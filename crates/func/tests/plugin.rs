@@ -222,7 +222,7 @@ fn configure_passes_the_kernel_registry() {
         serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     std::fs::remove_file(out).unwrap();
     let k = &cfg["kernels"];
-    assert_eq!(k.as_array().unwrap().len(), 5);
+    assert_eq!(k.as_array().unwrap().len(), 10);
     assert_eq!((&k[0]["id"], &k[0]["name"]), (&0.into(), &"opaque".into()));
     assert!(k[0].get("time").is_none());
     let e = &k[2];

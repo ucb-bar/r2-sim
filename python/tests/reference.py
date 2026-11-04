@@ -60,9 +60,78 @@ def softmax_apply(src: np.ndarray, stats: np.ndarray, scale: float) -> np.ndarra
     return np.exp(src.astype(np.float64) * scale - m) / l
 
 
+def rms_norm(x, scale, eps, shift=None) -> np.ndarray:
+    """x [rows][cols]; scale, shift [cols]. Returns y before the bf16
+    rounding: x r (1 + scale) (+ shift), r = 1 / sqrt(sum(x^2) / cols + eps)."""
+    x = x.astype(np.float64)
+    r = 1 / np.sqrt((x * x).sum(1, keepdims=True) / x.shape[1] + eps)
+    y = x * r * (1 + scale.astype(np.float64))
+    return y if shift is None else y + shift.astype(np.float64)
+
+
+def rope(x, pos0: int, base: float) -> np.ndarray:
+    """x [rows][heads][d]: row i at position pos0 + i, each head's halves
+    rotated by (pos0 + i) / base^(2 j / d). Returns y before the bf16
+    rounding."""
+    x = x.astype(np.float64)
+    rows, _, d = x.shape
+    h = d // 2
+    angle = (pos0 + np.arange(rows))[:, None] / float(base) ** (2 * np.arange(h) / d)[None, :]
+    cos, sin = np.cos(angle)[:, None, :], np.sin(angle)[:, None, :]
+    x1, x2 = x[..., :h], x[..., h:]
+    return np.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], -1)
+
+
+def softmax_merge(s, scale: float, stats=None) -> np.ndarray:
+    """One chunk of scores s [rows][cols] merged into stats [rows][2] (m,
+    l), or the chunk's own (m, l) when stats is None (FIRST)."""
+    t = s.astype(np.float64) * scale
+    mc = t.max(1)
+    lc = np.exp(t - mc[:, None]).sum(1)
+    if stats is None:
+        return np.stack([mc, lc], 1)
+    m, l = stats[:, 0].astype(np.float64), stats[:, 1].astype(np.float64)
+    m2 = np.maximum(m, mc)
+    return np.stack([m2, l * np.exp(m - m2) + lc * np.exp(mc - m2)], 1)
+
+
+def softmax_probs(s, stats, scale: float) -> np.ndarray:
+    """One chunk [rows][cols] and (m, l) [rows][2]. Returns p."""
+    m, l = stats[:, 0:1].astype(np.float64), stats[:, 1:2].astype(np.float64)
+    return np.exp(s.astype(np.float64) * scale - m) / l
+
+
+# The flags of epilogue_x (kernel 9).
+X_BIAS, X_GELU_TANH, X_RES, X_C_F32 = 2, 8, 4, 16
+X_SWISH, X_MUL, X_GATE, X_ALPHA, X_RES_F32, X_OUT_F32 = 512, 1024, 2048, 4096, 8192, 16384
+
+
+def epilogue_x(c, flags, res=None, bias=None, mul=None, gate=None, alpha=1.0) -> np.ndarray:
+    """One out tile: c, res, mul [rows][cols]; bias, gate [cols]. Returns
+    y before the rounding of out."""
+    y = c.astype(np.float64)
+    if flags & X_BIAS:
+        y = y + bias[None, :].astype(np.float64)
+    if flags & X_GELU_TANH:
+        y = gelu_tanh(y)
+    if flags & X_SWISH:
+        y = y / (1 + np.exp(-y))
+    if flags & X_MUL:
+        y = y * mul.astype(np.float64)
+    if flags & X_GATE:
+        y = y * gate[None, :].astype(np.float64)
+    if flags & X_ALPHA:
+        y = y * float(alpha)
+    if flags & X_RES:
+        y = y + res.astype(np.float64)
+    return y
+
+
 def _self_check() -> None:
-    """The chunked statistics equal the statistics of the whole row, and
-    the softmax of both halves sums to one per row."""
+    """The chunked statistics equal the statistics of the whole row, the
+    softmax of both halves sums to one per row, the merged softmax
+    statistics equal those of the whole row, and rope keeps the norm of
+    each pair of halves."""
     rng = np.random.default_rng(0)
     x = rng.normal(3.0, 2.0, (8, 300))
     st = row_stats(x[:, :128], None, 0)
@@ -73,6 +142,16 @@ def _self_check() -> None:
     ml = softmax_stats(s0, s1, 0.12)
     p = np.concatenate([softmax_apply(s0, ml, 0.12), softmax_apply(s1, ml, 0.12)], 1)
     assert np.allclose(p.sum(1), 1)
+    # softmax_merge over three chunks gives the statistics of the row.
+    s = rng.normal(size=(4, 300))
+    st = softmax_merge(s[:, :128], 0.1)
+    for c0, c1 in [(128, 256), (256, 300)]:
+        st = softmax_merge(s[:, c0:c1], 0.1, st)
+    assert np.allclose(st, softmax_merge(s, 0.1))
+    # rope keeps the norm of each half pair.
+    x = rng.normal(size=(5, 2, 8))
+    y = rope(x, 3, 1e4)
+    assert np.allclose(np.square(y).sum(-1), np.square(x).sum(-1))
     print("reference self-check ok")
 
 

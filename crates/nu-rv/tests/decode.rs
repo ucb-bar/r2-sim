@@ -470,8 +470,11 @@ fn a_muon_kernel_must_be_in_the_registry_with_its_block_size() {
     let at = abi.node(NeutrinoId(0)).scratch.clone().unwrap();
     let block = vec![0u8; 80];
     let desc = |kernel, bytes| vector(&abi, &b, kernel, bytes, at.base + BLOCK as u64);
-    let e = dec_with(&abi, &desc(7, 24), &block).unwrap_err();
-    assert!(e.ends_with("kernel 7 is not in the kernel registry"), "{e}");
+    let e = dec_with(&abi, &desc(70, 24), &block).unwrap_err();
+    assert!(
+        e.ends_with("kernel 70 is not in the kernel registry"),
+        "{e}"
+    );
     let e = dec_with(&abi, &desc(2, 72), &block).unwrap_err();
     assert!(
         e.ends_with("kernel 2 (epilogue) has an argument block of 72 bytes, not 80"),

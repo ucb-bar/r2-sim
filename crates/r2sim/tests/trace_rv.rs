@@ -254,7 +254,8 @@ fn a_muon_task_of_an_rv_run_is_labelled_with_its_kernel_and_flags() {
     assert_eq!(
         f("kind"),
         serde_json::json!({"name": "kind", "shift": 0, "bits": 16, "enum":
-            ["opaque", "row_stats", "epilogue", "softmax_stats", "softmax_apply"]})
+            ["opaque", "row_stats", "epilogue", "softmax_stats", "softmax_apply", "rms_norm",
+             "rope", "softmax_merge", "softmax_probs", "epilogue_x"]})
     );
     assert_eq!(
         f("bias"),
@@ -264,7 +265,11 @@ fn a_muon_task_of_an_rv_run_is_labelled_with_its_kernel_and_flags() {
         f("gelu_tanh"),
         serde_json::json!({"name": "gelu_tanh", "shift": 35, "bits": 1, "enum": ["", "+gelu_tanh"]})
     );
-    assert_eq!(s["format"], "{kind}{norm}{bias}{res}{gelu_tanh}{c_f32}");
+    assert_eq!(
+        s["format"],
+        "{kind}{norm}{bias}{res}{gelu_tanh}{c_f32}{shift}{vec_bf16}{first}{s_f32}{swish}{mul}\
+         {gate}{alpha}{res_f32}{out_f32}"
+    );
     // The format applied to the label.
     let label = 2 | BIAS << 32;
     let mut text = s["format"].as_str().unwrap().to_string();

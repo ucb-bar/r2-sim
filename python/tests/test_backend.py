@@ -188,15 +188,15 @@ def test_the_opaque_kernel_writes_nothing_and_an_unknown_kernel_is_an_error(prov
     r = Run(provider)
     r.apply(vector_desc(BASE, 0))
     assert not r.mem.any()
-    with pytest.raises(FuncError, match="unknown kernel 7"):
-        r.apply(vector_desc(BASE, 7, 24, 0x40), block=bytes(range(24)))
+    with pytest.raises(FuncError, match="unknown kernel 70"):
+        r.apply(vector_desc(BASE, 70, 24, 0x40), block=bytes(range(24)))
 
 
 def test_configure_names_each_registry_kernel_without_an_implementation():
-    extra = {"id": 9, "name": "layer_norm", "bytes": 8, "flags": {},
+    extra = {"id": 70, "name": "layer_norm", "bytes": 8, "flags": {},
              "fields": [{"name": "x", "type": "u64", "offset": 0}]}
     with pytest.raises(FuncError, match=r"provider numpy has no implementation of the registry kernels "
-                                        r"layer_norm \(id 9\)$"):
+                                        r"layer_norm \(id 70\)$"):
         Run(kernels=registry() + [extra])
 
 

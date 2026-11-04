@@ -120,10 +120,99 @@ def softmax_apply(t: Task, a: dict) -> None:
     t.write(t.need(a, "dst"), ld, "bf16", p.astype(F32))
 
 
+def rms_norm(t: Task, a: dict) -> None:
+    """Gemma's RMSNorm of each row: y = x r (1 + scale) (+ shift with
+    SHIFT), r = 1 / sqrt(sum(x^2) / cols + eps); dst = bf16(y) (dst may
+    be src)."""
+    rows, cols = a["rows"], a["cols"]
+    vec = "bf16" if t.has(a, "VEC_BF16") else "f32"
+    shift = t.need(a, "shift", " with SHIFT") if t.has(a, "SHIFT") else None
+    x = t.read(t.need(a, "src"), rows, cols, a["ld_src"], "bf16")
+    scale = t.read(t.need(a, "scale"), 1, cols, cols, vec)
+    r = F32(1) / np.sqrt(np.square(x).sum(1, dtype=F32) / F32(cols) + F32(a["eps"]))
+    y = x * r[:, None] * (F32(1) + scale)
+    if shift is not None:
+        y = y + t.read(shift, 1, cols, cols, vec)
+    t.write(t.need(a, "dst"), a["ld_dst"], "bf16", y.astype(F32))
+
+
+def rope(t: Task, a: dict) -> None:
+    """The rotary embedding of rows of heads: row i at position pos0 + i,
+    the halves of each head rotated by p / base^(2 j / d); dst = bf16 (dst
+    may be src)."""
+    rows, heads, d, ld = a["rows"], a["heads"], a["head_dim"], a["ld"]
+    h = d // 2
+    x = t.read(t.need(a, "src"), rows, heads * d, ld, "bf16").reshape(rows, heads, d)
+    j = np.arange(h, dtype=F32)
+    wavelength = np.power(F32(a["base"]), F32(2) * j / F32(d))
+    angle = (np.arange(rows, dtype=F32) + F32(a["pos0"]))[:, None] / wavelength[None, :]
+    cos, sin = np.cos(angle)[:, None, :], np.sin(angle)[:, None, :]
+    x1, x2 = x[..., :h], x[..., h:]
+    y = np.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], -1)
+    t.write(t.need(a, "dst"), ld, "bf16", y.reshape(rows, heads * d).astype(F32))
+
+
+def softmax_merge(t: Task, a: dict) -> None:
+    """Per row: the chunk's mc = max(scale s) and lc = sum exp(scale s - mc),
+    merged into the running (m, l) unless FIRST."""
+    rows, cols = a["rows"], a["cols"]
+    s_dt = "f32" if t.has(a, "S_F32") else "bf16"
+    stats = t.need(a, "stats")
+    s = t.read(t.need(a, "src"), rows, cols, a["ld"], s_dt) * F32(a["scale"])
+    mc = s.max(1)
+    lc = np.exp(s - mc[:, None]).sum(1, dtype=F32)
+    if t.has(a, "FIRST"):
+        m, l = mc, lc
+    else:
+        old = t.read(stats, rows, 2, 2, "f32")
+        m = np.maximum(old[:, 0], mc)
+        l = old[:, 1] * np.exp(old[:, 0] - m) + lc * np.exp(mc - m)
+    t.write(stats, 2, "f32", np.stack([m, l], 1).astype(F32))
+
+
+def softmax_probs(t: Task, a: dict) -> None:
+    """One chunk: p = exp(scale s - m) / l, dst = bf16(p)."""
+    rows, cols = a["rows"], a["cols"]
+    s_dt = "f32" if t.has(a, "S_F32") else "bf16"
+    s = t.read(t.need(a, "src"), rows, cols, a["ld_src"], s_dt)
+    st = t.read(t.need(a, "stats"), rows, 2, 2, "f32")
+    p = np.exp(s * F32(a["scale"]) - st[:, 0:1]) / st[:, 1:2]
+    t.write(t.need(a, "dst"), a["ld_dst"], "bf16", p.astype(F32))
+
+
+def epilogue_x(t: Task, a: dict) -> None:
+    """One out tile of a GEMM: y = C, then BIAS, GELU_TANH, SWISH, MUL,
+    GATE, ALPHA and RES in this order; out = bf16(y), or fp32 with
+    OUT_F32."""
+    rows, cols = a["rows"], a["cols"]
+    y = t.read(t.need(a, "c"), rows, cols, a["ld_c"], "f32" if t.has(a, "C_F32") else "bf16")
+    if t.has(a, "BIAS"):
+        y = y + t.read(t.need(a, "bias", " with BIAS"), 1, cols, cols, "f32")
+    if t.has(a, "GELU_TANH"):
+        y = F32(0.5) * y * (F32(1) + np.tanh(SQRT_2_OVER_PI * (y + GELU_C * y * y * y)))
+    if t.has(a, "SWISH"):
+        y = y / (F32(1) + np.exp(-y))
+    if t.has(a, "MUL"):
+        y = y * t.read(t.need(a, "mul", " with MUL"), rows, cols, a["ld_mul"], "bf16")
+    if t.has(a, "GATE"):
+        y = y * t.read(t.need(a, "gate", " with GATE"), 1, cols, cols, "bf16")
+    if t.has(a, "ALPHA"):
+        y = y * F32(a["alpha"])
+    if t.has(a, "RES"):
+        res_dt = "f32" if t.has(a, "RES_F32") else "bf16"
+        y = y + t.read(t.need(a, "res", " with RES"), rows, cols, a["ld_res"], res_dt)
+    t.write(t.need(a, "out"), a["ld_out"], "f32" if t.has(a, "OUT_F32") else "bf16", y.astype(F32))
+
+
 KERNELS = {
     "opaque": opaque,
     "row_stats": row_stats,
     "epilogue": epilogue,
     "softmax_stats": softmax_stats,
     "softmax_apply": softmax_apply,
+    "rms_norm": rms_norm,
+    "rope": rope,
+    "softmax_merge": softmax_merge,
+    "softmax_probs": softmax_probs,
+    "epilogue_x": epilogue_x,
 }

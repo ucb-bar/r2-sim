@@ -254,3 +254,241 @@ def test_kernel_0_is_a_registry_kernel_that_writes_nothing(provider):
     desc, b = muon("opaque", BASE, G, src=BASE + G, ops=100, bytes_in=64, bytes_out=64)
     r.apply(desc, block=b)
     assert not r.mem.any()
+
+
+# The kernels of the pi0.5 forward pass (kernels 5 to 9). Ragged shapes:
+# rows and columns that are not multiples of 128, leading dimensions
+# larger than the columns.
+SHIFT, VEC_BF16, FIRST, S_F32 = 32, 64, 128, 256
+
+
+def rms_norm_case(provider: str, flags: int, in_place: bool):
+    """rms_norm of 50 rows of 1000 columns (ld 1040 in, 1056 out, or 1040
+    in place): the rows (bf16), the reference, and the out rows with their
+    gaps."""
+    rng = np.random.default_rng(5 + flags + in_place)
+    rows, cols, eps = 50, 1000, 1e-6
+    ld_src = 1040
+    ld_dst = ld_src if in_place else 1056
+    vec = BF16 if flags & VEC_BF16 else F32
+    x = rng.normal(0.0, 2.0, (rows, cols)).astype(BF16)
+    scale = rng.normal(0.0, 0.5, cols).astype(vec)
+    shift = rng.normal(0.0, 0.5, cols).astype(vec)
+    r = Run(provider)
+    arena = Arena(r)
+    src = strided(r, x, ld_src, arena)
+    at_scale, at_shift = arena.put(scale), arena.put(shift)
+    dst = src if in_place else arena.alloc(rows * ld_dst * 2)
+    desc, b = muon("rms_norm", dst, rows * ld_dst * 2, src=src, dst=dst, scale=at_scale,
+                   shift=at_shift, rows=rows, cols=cols, ld_src=ld_src, ld_dst=ld_dst, eps=eps,
+                   flags=flags)
+    r.apply(desc, block=b)
+    want = ref.rms_norm(x, scale, F32(eps), shift if flags & SHIFT else None)
+    return (get_strided(r, dst, rows, cols, ld_dst, BF16), want,
+            r.get(dst, (rows, ld_dst), BF16))
+
+
+RMS_VARIANTS = [
+    ("plain", 0, False),
+    ("plain-in-place", 0, True),
+    ("adaptive-bf16", SHIFT | VEC_BF16, False),
+    ("adaptive-bf16-in-place", SHIFT | VEC_BF16, True),
+    ("shift-f32", SHIFT, False),
+    ("scale-bf16", VEC_BF16, False),
+]
+
+
+@pytest.mark.parametrize("name,flags,in_place", RMS_VARIANTS, ids=[v[0] for v in RMS_VARIANTS])
+def test_rms_norm(provider, name, flags, in_place):
+    got, want, rows = rms_norm_case(provider, flags, in_place)
+    within_one_ulp(got, want, atol=1e-6 * np.abs(want).max())
+    if not in_place:
+        assert not rows[:, 1000:].astype(F32).any()
+
+
+def rope_case(provider: str, rows: int, heads: int, d: int, ld: int, pos0: int, in_place: bool):
+    """rope of `rows` rows of `heads` heads of `d` (leading dimension `ld`)
+    from position pos0: the rows (bf16), the reference, the input, and the
+    out rows with their gaps."""
+    rng = np.random.default_rng(rows + heads + d + pos0)
+    x = rng.normal(0.0, 1.0, (rows, heads * d)).astype(BF16)
+    r = Run(provider)
+    arena = Arena(r)
+    src = strided(r, x, ld, arena)
+    dst = src if in_place else arena.alloc(rows * ld * 2)
+    desc, b = muon("rope", dst, rows * ld * 2, src=src, dst=dst, rows=rows, heads=heads,
+                   head_dim=d, ld=ld, pos0=pos0, base=1e4)
+    r.apply(desc, block=b)
+    want = ref.rope(x.reshape(rows, heads, d), pos0, F32(1e4)).reshape(rows, heads * d)
+    return (get_strided(r, dst, rows, heads * d, ld, BF16), want, x,
+            r.get(dst, (rows, ld), BF16))
+
+
+# (name, rows, heads, head_dim, ld, pos0, in place): q of the expert's 50
+# rows after a prefix of 811, K of the prefix in place, and a small head.
+ROPE_VARIANTS = [
+    ("q-expert", 50, 8, 256, 2112, 811, False),
+    ("k-prefix-in-place", 77, 1, 256, 320, 0, True),
+    ("small-heads", 33, 3, 64, 200, 5, False),
+]
+
+
+def rope_atol(x: np.ndarray, pos0: int, rows: int) -> float:
+    """The error of the fp32 angle: p / base^(2 j / d) with p up to pos0 +
+    rows carries a few fp32 ulps of p, times the magnitude of x."""
+    return 8 * (pos0 + rows) * 2.0 ** -24 * np.abs(x.astype(np.float64)).max()
+
+
+@pytest.mark.parametrize("name,rows,heads,d,ld,pos0,in_place", ROPE_VARIANTS,
+                         ids=[v[0] for v in ROPE_VARIANTS])
+def test_rope(provider, name, rows, heads, d, ld, pos0, in_place):
+    got, want, x, out = rope_case(provider, rows, heads, d, ld, pos0, in_place)
+    within_one_ulp(got, want, atol=rope_atol(x, pos0, rows) + 1e-6 * np.abs(want).max())
+    if not in_place:
+        assert not out[:, heads * d:].astype(F32).any()
+
+
+def softmax_merge_case(provider: str, s_f32: bool):
+    """softmax_merge over three chunks (128, 128 and 50 columns) of 40 rows
+    of scores in a slot of leading dimension 320: per chunk the statistics
+    and the reference from the same statistics before the chunk; then the
+    statistics against the whole rows."""
+    rng = np.random.default_rng(7 + s_f32)
+    rows, ld, scale = 40, 320, 1 / 16
+    s_dt = F32 if s_f32 else BF16
+    s = rng.normal(0.0, 30.0, (rows, 306)).astype(s_dt)
+    r = Run(provider)
+    arena = Arena(r)
+    src = strided(r, s, ld, arena)
+    stats = arena.alloc(rows * 8)
+    es = np.dtype(s_dt).itemsize
+    have, out = None, []
+    for c0, cols in [(0, 128), (128, 128), (256, 50)]:
+        flags = (S_F32 if s_f32 else 0) | (FIRST if c0 == 0 else 0)
+        desc, b = muon("softmax_merge", stats, rows * 8, src=src + es * c0, stats=stats, rows=rows,
+                       cols=cols, ld=ld, scale=scale, flags=flags)
+        r.apply(desc, block=b)
+        got = r.get(stats, (rows, 2), F32).copy()
+        out.append((got, ref.softmax_merge(s[:, c0:c0 + cols], scale, have)))
+        have = got
+    out.append((have, ref.softmax_merge(s, scale)))
+    return out
+
+
+@pytest.mark.parametrize("s_f32", [False, True], ids=["bf16", "f32"])
+def test_softmax_merge_of_three_chunks_gives_the_statistics_of_the_row(provider, s_f32):
+    for got, want in softmax_merge_case(provider, s_f32):
+        close_f32(got, want)
+
+
+def softmax_probs_case(provider: str, s_f32: bool):
+    """softmax_probs of a chunk of 40 rows of 50 columns (ld_src 320, ld_dst
+    64) with the statistics of the whole rows: p (bf16), the reference, and
+    the out rows with their gaps."""
+    rng = np.random.default_rng(9 + s_f32)
+    rows, cols, ld_src, ld_dst, scale = 40, 50, 320, 64, 1 / 16
+    s_dt = F32 if s_f32 else BF16
+    s = rng.normal(0.0, 30.0, (rows, 306)).astype(s_dt)
+    st = ref.softmax_merge(s, scale).astype(F32)
+    r = Run(provider)
+    arena = Arena(r)
+    es = np.dtype(s_dt).itemsize
+    src = strided(r, s, ld_src, arena)
+    at_st = arena.put(st)
+    dst = arena.alloc(rows * ld_dst * 2)
+    desc, b = muon("softmax_probs", dst, rows * ld_dst * 2, src=src + es * 256, dst=dst,
+                   stats=at_st, rows=rows, cols=cols, ld_src=ld_src, ld_dst=ld_dst, scale=scale,
+                   flags=S_F32 if s_f32 else 0)
+    r.apply(desc, block=b)
+    want = ref.softmax_probs(s[:, 256:], st, scale)
+    return get_strided(r, dst, rows, cols, ld_dst, BF16), want, r.get(dst, (rows, ld_dst), BF16)
+
+
+@pytest.mark.parametrize("s_f32", [False, True], ids=["bf16", "f32"])
+def test_softmax_probs(provider, s_f32):
+    got, want, rows = softmax_probs_case(provider, s_f32)
+    within_one_ulp(got, want, atol=1e-6 * np.abs(want).max())
+    assert not rows[:, 50:].astype(F32).any()
+
+
+# The epilogues of the design's dataflow, and every flag together: (name,
+# flags, rows, cols).
+X = ref
+X_VARIANTS = [
+    ("qkv", 0, 128, 128),
+    ("qkv-c-f32", X.X_C_F32, 128, 128),
+    ("o-res", X.X_RES | X.X_C_F32, 77, 128),
+    ("gate", X.X_GELU_TANH | X.X_C_F32, 77, 96),
+    ("up-mul", X.X_MUL | X.X_C_F32, 77, 96),
+    ("time-mlp", X.X_BIAS | X.X_SWISH | X.X_C_F32, 1, 1000),
+    ("modulation", X.X_BIAS | X.X_C_F32, 1, 1000),
+    ("expert-res", X.X_GATE | X.X_RES | X.X_C_F32, 50, 96),
+    ("x_t", X.X_BIAS | X.X_ALPHA | X.X_RES | X.X_RES_F32 | X.X_OUT_F32 | X.X_C_F32, 50, 32),
+    ("every-step-bf16",
+     X.X_BIAS | X.X_GELU_TANH | X.X_SWISH | X.X_MUL | X.X_GATE | X.X_ALPHA | X.X_RES, 50, 96),
+]
+
+
+def epilogue_x_case(provider: str, step: str, flags: int, rows: int, cols: int):
+    """epilogue_x of `step`: the out tile, the reference, and the out rows
+    with their gaps (ld_c, ld_out, ld_res, ld_mul larger than cols)."""
+    rng = np.random.default_rng(sum(map(ord, step)))
+    ld_c, ld_out, ld_res, ld_mul = cols + 64, cols + 16, cols + 32, cols + 48
+    c_dt = F32 if flags & X.X_C_F32 else BF16
+    res_dt = F32 if flags & X.X_RES_F32 else BF16
+    out_dt = F32 if flags & X.X_OUT_F32 else BF16
+    c = rng.normal(0.0, 2.0, (rows, cols)).astype(c_dt)
+    res = rng.normal(0.0, 1.0, (rows, cols)).astype(res_dt)
+    mul = rng.normal(0.0, 1.0, (rows, cols)).astype(BF16)
+    bias = rng.normal(0.0, 0.5, cols).astype(F32)
+    gate = rng.normal(0.0, 1.0, cols).astype(BF16)
+    alpha = -0.1
+    r = Run(provider)
+    arena = Arena(r)
+    at_c, at_res, at_mul = strided(r, c, ld_c, arena), strided(r, res, ld_res, arena), strided(
+        r, mul, ld_mul, arena)
+    at_bias, at_gate = arena.put(bias), arena.put(gate)
+    es = np.dtype(out_dt).itemsize
+    out = arena.alloc(rows * ld_out * es)
+    desc, b = muon("epilogue_x", out, rows * ld_out * es, c=at_c, out=out, res=at_res,
+                   bias=at_bias, mul=at_mul, gate=at_gate, rows=rows, cols=cols, ld_c=ld_c,
+                   ld_out=ld_out, ld_res=ld_res, ld_mul=ld_mul, alpha=alpha, flags=flags)
+    r.apply(desc, block=b)
+    want = ref.epilogue_x(c, flags, res=res, bias=bias, mul=mul, gate=gate, alpha=F32(alpha))
+    return (get_strided(r, out, rows, cols, ld_out, out_dt), want,
+            r.get(out, (rows, ld_out), out_dt))
+
+
+@pytest.mark.parametrize("step,flags,rows,cols", X_VARIANTS, ids=[v[0] for v in X_VARIANTS])
+def test_epilogue_x(provider, step, flags, rows, cols):
+    got, want, out = epilogue_x_case(provider, step, flags, rows, cols)
+    if flags & X.X_OUT_F32:
+        np.testing.assert_allclose(got.astype(np.float64), want, rtol=1e-5,
+                                   atol=1e-6 * np.abs(want).max())
+    else:
+        within_one_ulp(got, want, atol=1e-6 * np.abs(want).max())
+    assert not out[:, cols:].astype(F32).any()
+
+
+# (kernel, fields, the message): an address that a flag needs is 0.
+NEEDS = [
+    ("rms_norm", dict(scale=BASE + 2 * G, flags=SHIFT), "the address shift is 0 with SHIFT"),
+    ("rms_norm", dict(flags=0), "the address scale is 0"),
+    ("epilogue_x", dict(flags=X.X_MUL), "the address mul is 0 with MUL"),
+    ("epilogue_x", dict(flags=X.X_GATE), "the address gate is 0 with GATE"),
+    ("epilogue_x", dict(flags=X.X_RES), "the address res is 0 with RES"),
+    ("epilogue_x", dict(flags=X.X_BIAS), "the address bias is 0 with BIAS"),
+]
+
+
+@pytest.mark.parametrize("name,fields,msg", NEEDS, ids=[f"{n}-{m.split()[2]}" for n, _, m in NEEDS])
+def test_an_address_of_the_pi05_kernels_that_a_flag_needs_is_not_0(provider, name, fields, msg):
+    r = Run(provider)
+    common = dict(rows=1, cols=8)
+    if name == "rms_norm":
+        common.update(src=BASE + G, dst=BASE, ld_src=8, ld_dst=8)
+    else:
+        common.update(c=BASE + G, out=BASE, ld_c=8, ld_out=8, ld_res=8, ld_mul=8)
+    desc, b = muon(name, BASE, G, **common, **fields)
+    with pytest.raises(FuncError, match=f"kernel {name}: {msg}"):
+        r.apply(desc, block=b)

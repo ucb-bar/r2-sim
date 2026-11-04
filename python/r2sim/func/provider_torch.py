@@ -190,10 +190,112 @@ def softmax_apply(t: Task, a: dict) -> None:
     t.write(t.need(a, "dst"), ld, "bf16", p)
 
 
+def rms_norm(t: Task, a: dict) -> None:
+    """Gemma's RMSNorm of each row: y = x r (1 + scale) (+ shift with
+    SHIFT), r = 1 / sqrt(sum(x^2) / cols + eps); dst = bf16(y) (dst may
+    be src)."""
+    import torch
+
+    rows, cols = a["rows"], a["cols"]
+    vec = "bf16" if t.has(a, "VEC_BF16") else "f32"
+    shift = t.need(a, "shift", " with SHIFT") if t.has(a, "SHIFT") else None
+    x = t.read(t.need(a, "src"), rows, cols, a["ld_src"], "bf16")
+    scale = t.read(t.need(a, "scale"), 1, cols, cols, vec)
+    r = 1 / torch.sqrt(torch.square(x).sum(1) / f32(cols) + a["eps"])
+    y = x * r[:, None] * (1 + scale)
+    if shift is not None:
+        y = y + t.read(shift, 1, cols, cols, vec)
+    t.write(t.need(a, "dst"), a["ld_dst"], "bf16", y)
+
+
+def rope(t: Task, a: dict) -> None:
+    """The rotary embedding of rows of heads: row i at position pos0 + i,
+    the halves of each head rotated by p / base^(2 j / d); dst = bf16 (dst
+    may be src)."""
+    import torch
+
+    rows, heads, d, ld = a["rows"], a["heads"], a["head_dim"], a["ld"]
+    h = d // 2
+    x = t.read(t.need(a, "src"), rows, heads * d, ld, "bf16").reshape(rows, heads, d)
+    dev = x.device
+    j = torch.arange(h, dtype=torch.float32, device=dev)
+    base = torch.tensor(a["base"], dtype=torch.float32, device=dev)
+    wavelength = torch.pow(base, 2 * j / f32(d))
+    pos = torch.arange(rows, dtype=torch.float32, device=dev) + f32(a["pos0"])
+    angle = pos[:, None] / wavelength[None, :]
+    cos, sin = torch.cos(angle)[:, None, :], torch.sin(angle)[:, None, :]
+    x1, x2 = x[..., :h], x[..., h:]
+    y = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], -1)
+    t.write(t.need(a, "dst"), ld, "bf16", y.reshape(rows, heads * d))
+
+
+def softmax_merge(t: Task, a: dict) -> None:
+    """Per row: the chunk's mc = max(scale s) and lc = sum exp(scale s - mc),
+    merged into the running (m, l) unless FIRST."""
+    import torch
+
+    rows, cols = a["rows"], a["cols"]
+    s_dt = "f32" if t.has(a, "S_F32") else "bf16"
+    stats = t.need(a, "stats")
+    s = t.read(t.need(a, "src"), rows, cols, a["ld"], s_dt) * a["scale"]
+    mc = s.amax(1)
+    lc = torch.exp(s - mc[:, None]).sum(1)
+    if t.has(a, "FIRST"):
+        m, l = mc, lc
+    else:
+        old = t.read(stats, rows, 2, 2, "f32")
+        m = torch.maximum(old[:, 0], mc)
+        l = old[:, 1] * torch.exp(old[:, 0] - m) + lc * torch.exp(mc - m)
+    t.write(stats, 2, "f32", torch.stack([m, l], 1))
+
+
+def softmax_probs(t: Task, a: dict) -> None:
+    """One chunk: p = exp(scale s - m) / l, dst = bf16(p)."""
+    import torch
+
+    rows, cols = a["rows"], a["cols"]
+    s_dt = "f32" if t.has(a, "S_F32") else "bf16"
+    s = t.read(t.need(a, "src"), rows, cols, a["ld_src"], s_dt)
+    st = t.read(t.need(a, "stats"), rows, 2, 2, "f32")
+    p = torch.exp(s * a["scale"] - st[:, 0:1]) / st[:, 1:2]
+    t.write(t.need(a, "dst"), a["ld_dst"], "bf16", p)
+
+
+def epilogue_x(t: Task, a: dict) -> None:
+    """One out tile of a GEMM: y = C, then BIAS, GELU_TANH, SWISH, MUL,
+    GATE, ALPHA and RES in this order; out = bf16(y), or fp32 with
+    OUT_F32."""
+    import torch
+
+    rows, cols = a["rows"], a["cols"]
+    y = t.read(t.need(a, "c"), rows, cols, a["ld_c"], "f32" if t.has(a, "C_F32") else "bf16")
+    if t.has(a, "BIAS"):
+        y = y + t.read(t.need(a, "bias", " with BIAS"), 1, cols, cols, "f32")
+    if t.has(a, "GELU_TANH"):
+        y = 0.5 * y * (1 + torch.tanh(SQRT_2_OVER_PI * (y + GELU_C * y * y * y)))
+    if t.has(a, "SWISH"):
+        y = y / (1 + torch.exp(-y))
+    if t.has(a, "MUL"):
+        y = y * t.read(t.need(a, "mul", " with MUL"), rows, cols, a["ld_mul"], "bf16")
+    if t.has(a, "GATE"):
+        y = y * t.read(t.need(a, "gate", " with GATE"), 1, cols, cols, "bf16")
+    if t.has(a, "ALPHA"):
+        y = y * a["alpha"]
+    if t.has(a, "RES"):
+        res_dt = "f32" if t.has(a, "RES_F32") else "bf16"
+        y = y + t.read(t.need(a, "res", " with RES"), rows, cols, a["ld_res"], res_dt)
+    t.write(t.need(a, "out"), a["ld_out"], "f32" if t.has(a, "OUT_F32") else "bf16", y)
+
+
 KERNELS = {
     "opaque": opaque,
     "row_stats": row_stats,
     "epilogue": epilogue,
     "softmax_stats": softmax_stats,
     "softmax_apply": softmax_apply,
+    "rms_norm": rms_norm,
+    "rope": rope,
+    "softmax_merge": softmax_merge,
+    "softmax_probs": softmax_probs,
+    "epilogue_x": epilogue_x,
 }

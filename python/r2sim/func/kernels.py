@@ -85,6 +85,10 @@ class Task:
         """The bit of the kernel's flag `name`."""
         return self.kernel.flags[name]
 
+    def has(self, args: dict, name: str) -> bool:
+        """True when the block's field `flags` has the flag `name`."""
+        return bool(args["flags"] & self.flag(name))
+
     def need(self, args: dict, field: str, why: str = "") -> int:
         """The address `field`, which must not be 0."""
         if args[field] == 0:

@@ -5,7 +5,7 @@
 use sim_core::kernels::{self, FieldType, Traffic};
 
 #[test]
-fn the_registry_holds_kernel_0_and_the_four_encoder_kernels() {
+fn the_registry_holds_kernel_0_and_the_kernels_of_the_encoder_and_pi05() {
     let k = kernels::registry();
     let names: Vec<(u32, &str, u64)> = k.iter().map(|k| (k.id, k.name.as_str(), k.bytes)).collect();
     assert_eq!(
@@ -16,12 +16,18 @@ fn the_registry_holds_kernel_0_and_the_four_encoder_kernels() {
             (2, "epilogue", 80),
             (3, "softmax_stats", 40),
             (4, "softmax_apply", 40),
+            (5, "rms_norm", 56),
+            (6, "rope", 40),
+            (7, "softmax_merge", 40),
+            (8, "softmax_probs", 48),
+            (9, "epilogue_x", 80),
         ]
     );
     assert_eq!(kernels::by_id(3).unwrap().name, "softmax_stats");
-    assert!(kernels::by_id(5).is_none());
+    assert!(kernels::by_id(10).is_none());
     assert_eq!(kernels::name(0), Some("opaque"));
-    assert_eq!(kernels::name(9), None);
+    assert_eq!(kernels::name(9), Some("epilogue_x"));
+    assert_eq!(kernels::name(10), None);
 }
 
 #[test]
@@ -56,7 +62,17 @@ fn the_epilogue_block_is_80_bytes_with_eps_at_72_and_flags_at_76() {
             ("BIAS", 2),
             ("RES", 4),
             ("GELU_TANH", 8),
-            ("C_F32", 16)
+            ("C_F32", 16),
+            ("SHIFT", 32),
+            ("VEC_BF16", 64),
+            ("FIRST", 128),
+            ("S_F32", 256),
+            ("SWISH", 512),
+            ("MUL", 1024),
+            ("GATE", 2048),
+            ("ALPHA", 4096),
+            ("RES_F32", 8192),
+            ("OUT_F32", 16384)
         ]
     );
 }
@@ -192,9 +208,18 @@ fn each_check_of_time_rejects_a_bad_registry() {
         &k("{reads: [{field: a, bytes: n, unless: s}]}"),
         "time: field s is f32, not an integer field",
     );
+    // if and unless together, and lists of names: every name is checked.
+    assert!(kernels::parse(&k(
+        "{reads: [{field: a, bytes: n, if: [A, n], unless: pad}]}"
+    ))
+    .is_ok());
     bad(
-        &k("{reads: [{field: a, bytes: n, if: A, unless: n}]}"),
-        "time: both if and unless in one entry",
+        &k("{reads: [{field: a, bytes: n, if: [A, B]}]}"),
+        "time: B is neither a flag of the kernel nor a field of the block",
+    );
+    bad(
+        &k("{ops: [{expr: n, unless: [n, s]}]}"),
+        "time: field s is f32, not an integer field",
     );
     bad(&k("{ops: [n], extra: []}"), "unknown field `extra`");
     // A flag needs the field flags.
@@ -422,5 +447,162 @@ fn a_block_of_the_wrong_size_and_an_overflow_are_errors() {
     assert_eq!(
         kernels::by_id(1).unwrap().traffic(&big, DST).unwrap_err(),
         "kernel row_stats (id 1): time: \"rows * cols * 4\" overflows u64"
+    );
+}
+
+#[test]
+fn the_traffic_of_the_pi05_kernels() {
+    const SHIFT: u64 = 32;
+    const VEC_BF16: u64 = 64;
+    const FIRST: u64 = 128;
+    const S_F32: u64 = 256;
+    let (src, dst, a, b, c) = (0x1_0000, 0x2_0000, 0x3_0000, 0x4_0000, 0x5_0000);
+    // rms_norm, 50 rows of 1024 (the expert): plain with fp32 scale, then
+    // adaptive with bf16 scale and shift, then a shift in fp32.
+    let rms = |flags: u64| {
+        traffic(
+            5,
+            &[
+                ("src", src),
+                ("dst", dst),
+                ("scale", a),
+                ("shift", b),
+                ("rows", 50),
+                ("cols", 1024),
+                ("flags", flags),
+            ],
+            DST,
+        )
+    };
+    let x = 50 * 1024;
+    assert_eq!(
+        rms(0),
+        t(x * 4, &[(src, x * 2), (a, 4096)], &[(dst, x * 2)])
+    );
+    assert_eq!(
+        rms(SHIFT | VEC_BF16),
+        t(
+            x * 5,
+            &[(src, x * 2), (a, 2048), (b, 2048)],
+            &[(dst, x * 2)]
+        )
+    );
+    assert_eq!(
+        rms(SHIFT),
+        t(
+            x * 5,
+            &[(src, x * 2), (a, 4096), (b, 4096)],
+            &[(dst, x * 2)]
+        )
+    );
+    // rope, 128 rows of 8 heads of 256, in place.
+    let v = [
+        ("src", src),
+        ("dst", src),
+        ("rows", 128),
+        ("heads", 8),
+        ("head_dim", 256),
+    ];
+    let e = 128 * 8 * 256;
+    assert_eq!(
+        traffic(6, &v, DST),
+        t(e * 3 + 128 * 256 * 8, &[(src, e * 2)], &[(src, e * 2)])
+    );
+    // softmax_merge over a chunk of 128 x 128: the first chunk (bf16
+    // scores) does not read the statistics; a later one in fp32 does.
+    let merge = |flags: u64| {
+        traffic(
+            7,
+            &[
+                ("src", src),
+                ("stats", c),
+                ("rows", 128),
+                ("cols", 128),
+                ("flags", flags),
+            ],
+            DST,
+        )
+    };
+    let s = 128 * 128;
+    assert_eq!(merge(FIRST), t(s * 12, &[(src, s * 2)], &[(c, 1024)]));
+    assert_eq!(
+        merge(S_F32),
+        t(s * 12, &[(src, s * 4), (c, 1024)], &[(c, 1024)])
+    );
+    // softmax_probs of fp32 scores.
+    let v = [
+        ("src", src),
+        ("dst", dst),
+        ("stats", c),
+        ("rows", 128),
+        ("cols", 128),
+        ("flags", S_F32),
+    ];
+    assert_eq!(
+        traffic(8, &v, DST),
+        t(s * 11, &[(src, s * 4), (c, 1024)], &[(dst, s * 2)])
+    );
+}
+
+#[test]
+fn the_traffic_of_epilogue_x_by_its_flags() {
+    const BIAS: u64 = 2;
+    const RES: u64 = 4;
+    const GELU_TANH: u64 = 8;
+    const C_F32: u64 = 16;
+    const SWISH: u64 = 512;
+    const MUL: u64 = 1024;
+    const GATE: u64 = 2048;
+    const ALPHA: u64 = 4096;
+    const RES_F32: u64 = 8192;
+    const OUT_F32: u64 = 16384;
+    let (c, out, res, bias, mul, gate) =
+        (0x1_0000, 0x2_0000, 0x3_0000, 0x4_0000, 0x5_0000, 0x6_0000);
+    let run = |rows: u64, cols: u64, flags: u64| {
+        traffic(
+            9,
+            &[
+                ("c", c),
+                ("out", out),
+                ("res", res),
+                ("bias", bias),
+                ("mul", mul),
+                ("gate", gate),
+                ("rows", rows),
+                ("cols", cols),
+                ("flags", flags),
+            ],
+            DST,
+        )
+    };
+    // No flag: C to out, both bf16.
+    let tile = 128 * 128;
+    assert_eq!(run(128, 128, 0), t(0, &[(c, tile * 2)], &[(out, tile * 2)]));
+    // Every step with bf16 operands: 1 + 8 + 10 + 1 + 1 + 1 + 1 lane-ops
+    // per element.
+    let all = BIAS | GELU_TANH | SWISH | MUL | GATE | ALPHA | RES;
+    assert_eq!(
+        run(128, 128, all),
+        t(
+            tile * 23,
+            &[
+                (c, tile * 2),
+                (res, tile * 2),
+                (mul, tile * 2),
+                (bias, 512),
+                (gate, 256)
+            ],
+            &[(out, tile * 2)]
+        )
+    );
+    // The step of x_t (50 x 32): C, res and out in fp32.
+    let x = 50 * 32;
+    assert_eq!(
+        run(50, 32, BIAS | ALPHA | RES | RES_F32 | OUT_F32 | C_F32),
+        t(
+            x * 3,
+            &[(c, x * 4), (res, x * 4), (bias, 128)],
+            &[(out, x * 4)]
+        )
     );
 }

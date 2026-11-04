@@ -1,8 +1,8 @@
 //! The section `time` of a kernel: the traffic of a task from its argument
 //! block (the lane operations, and the bytes read and written per address).
 //!
-//! - `ops`: a list of terms, each an expression or `{expr, if: NAME}` /
-//!   `{expr, unless: NAME}`; the lane operations are their sum.
+//! - `ops`: a list of terms, each an expression or `{expr, if?, unless?}`;
+//!   the lane operations are their sum.
 //! - `latency`: a list of terms as `ops`; the task's fixed latency in
 //!   cycles is their sum. It uses no resource: the task's chunk starts its
 //!   work after it (as after the Muon's `overhead`).
@@ -12,6 +12,9 @@
 //!   `dst`) and for an address of 0.
 //! - An expression is a sum (`+`) of products (`*`) of integer literals and
 //!   the u32 and u64 fields of the block.
+//! - `if` and `unless` each name one NAME or a list of them: a term or an
+//!   entry counts when every NAME of `if` is true and every NAME of
+//!   `unless` is false.
 //! - NAME is a flag of the kernel (a bit of its u32 field `flags`) or a u32
 //!   or u64 field of the block (true when not 0).
 //!
@@ -53,6 +56,23 @@ impl Text {
     }
 }
 
+/// The names of `if` or `unless`: one, or a list.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Names {
+    One(String),
+    List(Vec<String>),
+}
+
+impl Names {
+    fn list(&self) -> &[String] {
+        match self {
+            Self::One(n) => std::slice::from_ref(n),
+            Self::List(l) => l,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum TermEntry {
@@ -65,8 +85,8 @@ enum TermEntry {
 struct CondTerm {
     expr: Text,
     #[serde(rename = "if")]
-    if_: Option<String>,
-    unless: Option<String>,
+    if_: Option<Names>,
+    unless: Option<Names>,
 }
 
 #[derive(Deserialize)]
@@ -75,8 +95,8 @@ struct AccessEntry {
     field: String,
     bytes: Text,
     #[serde(rename = "if")]
-    if_: Option<String>,
-    unless: Option<String>,
+    if_: Option<Names>,
+    unless: Option<Names>,
 }
 
 /// The traffic of a kernel, resolved against its block.
@@ -92,7 +112,8 @@ pub struct Time {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Term {
     pub expr: Expr,
-    pub cond: Option<Cond>,
+    /// Every condition must hold (none: always).
+    pub cond: Vec<Cond>,
 }
 
 /// An entry of `reads` or `writes`.
@@ -100,7 +121,8 @@ pub struct Term {
 pub struct Access {
     pub address: Address,
     pub bytes: Expr,
-    pub cond: Option<Cond>,
+    /// Every condition must hold (none: always).
+    pub cond: Vec<Cond>,
 }
 
 /// The address of an access.
@@ -112,7 +134,7 @@ pub enum Address {
     Dst,
 }
 
-/// The condition of a term or an access: `if: name` or `unless: name`.
+/// One condition of a term or an access: a name of `if` or of `unless`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cond {
     pub name: String,
@@ -241,17 +263,22 @@ fn expr(text: &Text, fields: &[Field]) -> Result<Expr, String> {
     Ok(Expr { text, terms })
 }
 
-fn cond(
-    if_: &Option<String>,
-    unless: &Option<String>,
+/// The conditions of `if` and `unless`.
+fn conds(
+    if_: &Option<Names>,
+    unless: &Option<Names>,
     kernel: &Kernel,
-) -> Result<Option<Cond>, String> {
-    let (name, negate) = match (if_, unless) {
-        (Some(_), Some(_)) => return Err("both if and unless in one entry".into()),
-        (Some(n), None) => (n, false),
-        (None, Some(n)) => (n, true),
-        (None, None) => return Ok(None),
-    };
+) -> Result<Vec<Cond>, String> {
+    let mut out = Vec::new();
+    for (names, negate) in [(if_, false), (unless, true)] {
+        for name in names.as_ref().map_or(&[][..], Names::list) {
+            out.push(cond(name, negate, kernel)?);
+        }
+    }
+    Ok(out)
+}
+
+fn cond(name: &str, negate: bool, kernel: &Kernel) -> Result<Cond, String> {
     let test = if let Some(&bit) = kernel.flags.get(name) {
         let flags = kernel
             .field("flags")
@@ -268,11 +295,11 @@ fn cond(
             "{name} is neither a flag of the kernel nor a field of the block"
         ));
     };
-    Ok(Some(Cond {
-        name: name.clone(),
+    Ok(Cond {
+        name: name.to_string(),
         unless: negate,
         test,
-    }))
+    })
 }
 
 fn access(e: &AccessEntry, kernel: &Kernel) -> Result<Access, String> {
@@ -292,7 +319,7 @@ fn access(e: &AccessEntry, kernel: &Kernel) -> Result<Access, String> {
     Ok(Access {
         address,
         bytes: expr(&e.bytes, &kernel.fields)?,
-        cond: cond(&e.if_, &e.unless, kernel)?,
+        cond: conds(&e.if_, &e.unless, kernel)?,
     })
 }
 
@@ -302,11 +329,11 @@ fn terms(l: &[TermEntry], kernel: &Kernel) -> Result<Vec<Term>, String> {
             Ok(match t {
                 TermEntry::Plain(text) => Term {
                     expr: expr(text, &kernel.fields)?,
-                    cond: None,
+                    cond: Vec::new(),
                 },
                 TermEntry::Cond(c) => Term {
                     expr: expr(&c.expr, &kernel.fields)?,
-                    cond: cond(&c.if_, &c.unless, kernel)?,
+                    cond: conds(&c.if_, &c.unless, kernel)?,
                 },
             })
         })
@@ -351,7 +378,7 @@ impl Kernel {
                 )
             })
         };
-        let on = |c: &Option<Cond>| c.as_ref().is_none_or(|c| c.holds(block));
+        let on = |c: &[Cond]| c.iter().all(|c| c.holds(block));
         let sum = |list: &[Term], what: &str| -> Result<u64, String> {
             let mut total = 0u64;
             for t in list.iter().filter(|t| on(&t.cond)) {

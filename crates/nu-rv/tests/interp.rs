@@ -228,7 +228,7 @@ fn bad_descriptors_stop_the_run() {
 fn a_muon_kernel_outside_the_registry_names_the_pc_and_the_kernel() {
     let code = [k(rv::A0, 0), rv::invoke(rv::A0, rv::A0)];
     let consts = [SCRATCH + 0x100];
-    let args = common::vector_args(7, 24, SCRATCH + 0x300);
+    let args = common::vector_args(70, 24, SCRATCH + 0x300);
     let d = Desc {
         opcode: 4,
         pe: 0,
@@ -242,7 +242,7 @@ fn a_muon_kernel_outside_the_registry_names_the_pc_and_the_kernel() {
     let e = error(&code, &consts, &[(0x100, d.bytes())]);
     assert!(
         e.contains(
-            "root: pc 0x8: descriptor at 0x1f1000100: kernel 7 is not in the kernel registry"
+            "root: pc 0x8: descriptor at 0x1f1000100: kernel 70 is not in the kernel registry"
         ),
         "{e}"
     );

@@ -12,7 +12,7 @@
 #
 # `time` gives the traffic of a task from its block:
 # - `ops`: the lane operations, the sum of the terms. A term is an
-#   expression, or {expr, if: NAME} / {expr, unless: NAME}.
+#   expression, or {expr, if?, unless?}.
 # - `latency`: the task's fixed latency in cycles, the sum of the terms (as
 #   `ops`). It uses no resource: the task starts its work after it, as
 #   after the Muon's `overhead`.
@@ -20,9 +20,15 @@
 #   bytes read from (written to) the memory block that holds the address
 #   in the u64 field `field`; `dst` (or an address of 0) is the base of the
 #   task's destination range.
+# - `if` and `unless` each give one NAME or a list of names: a term or an
+#   entry counts when every NAME of `if` is true and every NAME of
+#   `unless` is false.
 # - An expression is a sum (+) of products (*) of integer literals and the
 #   u32 and u64 fields of the block. NAME is a flag of the kernel (a bit of
 #   its field `flags`) or an integer field of the block (true when not 0).
+# - A flag name has one bit in every kernel that has it, and a bit has one
+#   name in the registry (the label of a task in a trace decodes the flags
+#   by bit).
 # - An entry whose condition is false or whose bytes are 0 has no traffic.
 
 - id: 0
@@ -159,3 +165,176 @@
       - {field: stats, bytes: rows * 8}
     writes:
       - {field: dst, bytes: rows * cols * 2}
+
+- id: 5
+  name: rms_norm
+  summary: Gemma's RMSNorm of each row, plain or adaptive
+  semantics: |
+    Per row, in fp32: r = 1 / sqrt(sum(x^2) / cols + eps). Per element: y =
+    x r (1 + scale[j]). With SHIFT: y += shift[j]. Then dst = bf16(y).
+    scale and shift are fp32, or bf16 with VEC_BF16.
+  flags:
+    SHIFT: 32
+    VEC_BF16: 64
+  fields:
+    - [src, u64, "read: bf16 [rows][cols], ld_src"]
+    - [dst, u64, "write: bf16 [rows][cols], ld_dst (may be src)"]
+    - [scale, u64, "read: [cols], fp32 or bf16 with VEC_BF16"]
+    - [shift, u64, "read: [cols], fp32 or bf16 with VEC_BF16; with SHIFT"]
+    - [rows, u32, "the rows"]
+    - [cols, u32, "the columns"]
+    - [ld_src, u32, "the leading dimension of src"]
+    - [ld_dst, u32, "the leading dimension of dst"]
+    - [eps, f32, "the epsilon"]
+    - [flags, u32, "SHIFT, VEC_BF16"]
+  time:
+    ops:
+      - rows * cols * 4
+      - {expr: rows * cols, if: SHIFT}
+    reads:
+      - {field: src, bytes: rows * cols * 2}
+      - {field: scale, bytes: cols * 4, unless: VEC_BF16}
+      - {field: scale, bytes: cols * 2, if: VEC_BF16}
+      - {field: shift, bytes: cols * 4, if: SHIFT, unless: VEC_BF16}
+      - {field: shift, bytes: cols * 2, if: [SHIFT, VEC_BF16]}
+    writes:
+      - {field: dst, bytes: rows * cols * 2}
+
+- id: 6
+  name: rope
+  summary: the rotary embedding of rows of heads
+  semantics: |
+    Row i has the position p = pos0 + i. Per row, head and j < d / 2 (d =
+    head_dim), in fp32: t_j = base^(2 j / d), a = p / t_j, x1 = x[j], x2 =
+    x[j + d / 2]. Then dst[j] = bf16(x1 cos a - x2 sin a) and dst[j + d /
+    2] = bf16(x2 cos a + x1 sin a). Head h of row i starts at element i ld
+    + h d.
+  fields:
+    - [src, u64, "read: bf16 [rows][heads][head_dim], ld"]
+    - [dst, u64, "write: bf16 [rows][heads][head_dim], ld (may be src)"]
+    - [rows, u32, "the rows"]
+    - [heads, u32, "the heads per row"]
+    - [head_dim, u32, "the elements per head (even)"]
+    - [ld, u32, "the leading dimension of src and dst"]
+    - [pos0, u32, "the position of row 0"]
+    - [base, f32, "the base of the wavelengths (for example 10000)"]
+  time:
+    ops:
+      - rows * heads * head_dim * 3
+      - rows * head_dim * 8
+    reads:
+      - {field: src, bytes: rows * heads * head_dim * 2}
+    writes:
+      - {field: dst, bytes: rows * heads * head_dim * 2}
+
+- id: 7
+  name: softmax_merge
+  summary: the running maximum and sum of exponentials over one chunk of attention scores
+  semantics: |
+    Per row, in fp32: t = scale s, mc = max t, lc = sum exp(t - mc). With
+    FIRST: (m, l) = (mc, lc). Else m' = max(m, mc), l = l exp(m - m') + lc
+    exp(mc - m'), m = m'. s is bf16, or fp32 with S_F32.
+  flags:
+    FIRST: 128
+    S_F32: 256
+  fields:
+    - [src, u64, "read: the scores [rows][cols], ld: bf16, or fp32 with S_F32"]
+    - [stats, u64, "read (unless FIRST) and write: fp32 [rows][2] (m, l)"]
+    - [rows, u32, "the rows"]
+    - [cols, u32, "the columns of the chunk"]
+    - [ld, u32, "the leading dimension of src"]
+    - [scale, f32, "the attention scale"]
+    - [flags, u32, "FIRST, S_F32"]
+    - [reserved, u32, "0"]
+  time:
+    ops: [rows * cols * 12]
+    reads:
+      - {field: src, bytes: rows * cols * 2, unless: S_F32}
+      - {field: src, bytes: rows * cols * 4, if: S_F32}
+      - {field: stats, bytes: rows * 8, unless: FIRST}
+    writes:
+      - {field: stats, bytes: rows * 8}
+
+- id: 8
+  name: softmax_probs
+  summary: the probabilities of one chunk of attention scores
+  semantics: |
+    Per element, in fp32: p = exp(scale s - m) / l. Then dst = bf16(p). s
+    is bf16, or fp32 with S_F32.
+  flags:
+    S_F32: 256
+  fields:
+    - [src, u64, "read: the scores [rows][cols], ld_src: bf16, or fp32 with S_F32"]
+    - [dst, u64, "write: bf16 [rows][cols], ld_dst"]
+    - [stats, u64, "read: fp32 [rows][2] (m, l)"]
+    - [rows, u32, "the rows"]
+    - [cols, u32, "the columns of the chunk"]
+    - [ld_src, u32, "the leading dimension of src"]
+    - [ld_dst, u32, "the leading dimension of dst"]
+    - [scale, f32, "the same scale as softmax_merge"]
+    - [flags, u32, "S_F32"]
+  time:
+    ops: [rows * cols * 11]
+    reads:
+      - {field: src, bytes: rows * cols * 2, unless: S_F32}
+      - {field: src, bytes: rows * cols * 4, if: S_F32}
+      - {field: stats, bytes: rows * 8}
+    writes:
+      - {field: dst, bytes: rows * cols * 2}
+
+- id: 9
+  name: epilogue_x
+  summary: one out tile of a GEMM, from C to the output, with the steps of the flags
+  semantics: |
+    Per element, in fp32, in this order: y = c. BIAS: y += bias[j].
+    GELU_TANH: y = 0.5 y (1 + tanh(sqrt(2 / pi) (y + 0.044715 y^3))).
+    SWISH: y = y / (1 + exp(-y)). MUL: y *= mul. GATE: y *= gate[j].
+    ALPHA: y *= alpha. RES: y += res. Then out = bf16(y), or fp32 with
+    OUT_F32. C is bf16, or fp32 with C_F32; res is bf16, or fp32 with
+    RES_F32. An address that a flag needs and that is 0 is an error.
+  flags:
+    BIAS: 2
+    GELU_TANH: 8
+    C_F32: 16
+    SWISH: 512
+    MUL: 1024
+    GATE: 2048
+    ALPHA: 4096
+    RES: 4
+    RES_F32: 8192
+    OUT_F32: 16384
+  fields:
+    - [c, u64, "read: C [rows][cols], ld_c: bf16, or fp32 with C_F32"]
+    - [out, u64, "write: [rows][cols], ld_out: bf16, or fp32 with OUT_F32"]
+    - [res, u64, "read: [rows][cols], ld_res: bf16, or fp32 with RES_F32; with RES"]
+    - [bias, u64, "read: fp32 [cols]; with BIAS"]
+    - [mul, u64, "read: bf16 [rows][cols], ld_mul; with MUL"]
+    - [gate, u64, "read: bf16 [cols]; with GATE"]
+    - [rows, u32, "the rows"]
+    - [cols, u32, "the columns"]
+    - [ld_c, u32, "the leading dimension of c"]
+    - [ld_out, u32, "the leading dimension of out"]
+    - [ld_res, u32, "the leading dimension of res"]
+    - [ld_mul, u32, "the leading dimension of mul"]
+    - [alpha, f32, "the factor; with ALPHA"]
+    - [flags, u32, "BIAS, GELU_TANH, SWISH, MUL, GATE, ALPHA, RES, RES_F32, OUT_F32, C_F32"]
+  time:
+    ops:
+      - {expr: rows * cols, if: BIAS}
+      - {expr: rows * cols * 8, if: GELU_TANH}
+      - {expr: rows * cols * 10, if: SWISH}
+      - {expr: rows * cols, if: MUL}
+      - {expr: rows * cols, if: GATE}
+      - {expr: rows * cols, if: ALPHA}
+      - {expr: rows * cols, if: RES}
+    reads:
+      - {field: c, bytes: rows * cols * 2, unless: C_F32}
+      - {field: c, bytes: rows * cols * 4, if: C_F32}
+      - {field: res, bytes: rows * cols * 2, if: RES, unless: RES_F32}
+      - {field: res, bytes: rows * cols * 4, if: [RES, RES_F32]}
+      - {field: mul, bytes: rows * cols * 2, if: MUL}
+      - {field: bias, bytes: cols * 4, if: BIAS}
+      - {field: gate, bytes: cols * 2, if: GATE}
+    writes:
+      - {field: out, bytes: rows * cols * 2, unless: OUT_F32}
+      - {field: out, bytes: rows * cols * 4, if: OUT_F32}

@@ -1,7 +1,8 @@
 """numpy against torch on the same inputs: equal bytes for the DMA (one
 row and 2D) and for matmuls with integer data (every fp32 sum exact); the
-kernels within one bf16 ulp of each other (bf16 outputs) or 1e-5 relative
-(fp32 statistics)."""
+kernels within one bf16 ulp of each other (bf16 outputs; the kernels of
+pi0.5 plus 1e-6 of the largest magnitude, and for rope the error of the
+fp32 angle) or 1e-5 relative (fp32 values)."""
 
 import ml_dtypes
 import numpy as np
@@ -64,12 +65,20 @@ def test_matmuls_with_integer_data_give_the_same_bytes():
     assert x[0x40000:0x48000].any()
 
 
-def bf16_close(x: np.ndarray, y: np.ndarray) -> None:
-    """Within one bf16 ulp of the larger magnitude."""
+def bf16_close(x: np.ndarray, y: np.ndarray, atol: float = 0.0) -> None:
+    """Within one bf16 ulp of the larger magnitude, plus `atol` (values near
+    zero after a cancellation, where the fp32 functions of numpy and torch
+    differ by a few fp32 ulps of the operands)."""
     x, y = x.astype(np.float64), y.astype(np.float64)
     big = np.maximum(np.abs(x), np.abs(y))
     ulp = np.exp2(np.floor(np.log2(np.where(big > 0, big, 1))) - 7)
-    assert (np.abs(x - y) <= ulp).all()
+    assert (np.abs(x - y) <= ulp + atol).all()
+
+
+def near_zero(x: np.ndarray) -> float:
+    """The absolute term of the new kernels' comparisons: 1e-6 of the
+    largest magnitude."""
+    return 1e-6 * np.abs(x.astype(np.float64)).max()
 
 
 def test_row_stats():
@@ -91,3 +100,40 @@ def test_softmax_stats():
 
 def test_softmax_apply():
     bf16_close(tk.softmax_apply_case("numpy")[0], tk.softmax_apply_case("torch")[0])
+
+
+@pytest.mark.parametrize("name,flags,in_place", tk.RMS_VARIANTS, ids=[v[0] for v in tk.RMS_VARIANTS])
+def test_rms_norm(name, flags, in_place):
+    x = tk.rms_norm_case("numpy", flags, in_place)[0]
+    bf16_close(x, tk.rms_norm_case("torch", flags, in_place)[0], near_zero(x))
+
+
+@pytest.mark.parametrize("name,rows,heads,d,ld,pos0,in_place", tk.ROPE_VARIANTS,
+                         ids=[v[0] for v in tk.ROPE_VARIANTS])
+def test_rope(name, rows, heads, d, ld, pos0, in_place):
+    x, _, src, _ = tk.rope_case("numpy", rows, heads, d, ld, pos0, in_place)
+    y = tk.rope_case("torch", rows, heads, d, ld, pos0, in_place)[0]
+    bf16_close(x, y, tk.rope_atol(src, pos0, rows) + near_zero(x))
+
+
+@pytest.mark.parametrize("s_f32", [False, True], ids=["bf16", "f32"])
+def test_softmax_merge(s_f32):
+    for (x, _), (y, _) in zip(tk.softmax_merge_case("numpy", s_f32),
+                              tk.softmax_merge_case("torch", s_f32)):
+        np.testing.assert_allclose(x, y, rtol=1e-5)
+
+
+@pytest.mark.parametrize("s_f32", [False, True], ids=["bf16", "f32"])
+def test_softmax_probs(s_f32):
+    x = tk.softmax_probs_case("numpy", s_f32)[0]
+    bf16_close(x, tk.softmax_probs_case("torch", s_f32)[0], near_zero(x))
+
+
+@pytest.mark.parametrize("step,flags,rows,cols", tk.X_VARIANTS, ids=[v[0] for v in tk.X_VARIANTS])
+def test_epilogue_x(step, flags, rows, cols):
+    x = tk.epilogue_x_case("numpy", step, flags, rows, cols)[0]
+    y = tk.epilogue_x_case("torch", step, flags, rows, cols)[0]
+    if flags & tk.X.X_OUT_F32:
+        np.testing.assert_allclose(x, y, rtol=1e-5, atol=1e-6 * np.abs(x).max())
+    else:
+        bf16_close(x, y, near_zero(x))
