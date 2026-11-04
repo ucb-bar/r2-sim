@@ -16,11 +16,12 @@ fabric:
   - {name: clsbus_to_sbus, topology: link, from: $this.clsbus, to: $parent.sbus, bw_bytes: 256, wr_bytes: 256, latency: 20}
   - {name: clcbus_to_cbus, topology: link, from: $this.clcbus, to: $parent.cbus, bw_bytes: 8, beat_bytes: 8, latency: 20, control: true}
 memory:
-  # The gpc's HBM slice (NUMA, Radiance 2 spec Section 3.1): 4 GiB (one
-  # address set), half of the 8 GiB of the 2p device; 512 B/cycle at 1 GHz, about the per-GPC
-  # share of a GB200-class part (8 TB/s over 16 GPCs); latency 200 cycles:
-  # DRAM access plus controller.
-  - {name: hbm, type: dram, addr: [[0x0, 0x100000000]], bw_bytes: 512, latency: 200,
+  # The gpc's HBM slice (NUMA, Radiance 2 spec Section 3.1): 7.5 GiB, the
+  # most below the gpc's sync space in its 8 GiB own space (2026-11-04: a
+  # full bf16 copy of the pi0.5 weights, 5.4 GB, per gpc; 4 GiB before);
+  # 512 B/cycle at 1 GHz, about the per-GPC share of a GB200-class part
+  # (8 TB/s over 16 GPCs); latency 200 cycles: DRAM access plus controller.
+  - {name: hbm, type: dram, addr: [[0x0, 0x1E0000000]], bw_bytes: 512, latency: 200,
      slave: $this.clsbus}
   - {name: sync, type: sync, addr: [[0x1F0000000, 0x1F1000000]]}
 compute:
