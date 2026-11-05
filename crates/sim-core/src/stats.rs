@@ -80,6 +80,18 @@ pub enum SimWarning {
         /// Gid of the `null` task.
         writer: Option<u64>,
     },
+    /// A `nu.vreset` of an address that never had a version table entry on
+    /// its owner during the run: the address is not the base of a versioned
+    /// `dst` (another offset, or a byte address where a granule address
+    /// belongs). A reset of a base that has no entry at that time but had
+    /// one before or gets one later is not a warning. Once per owner and
+    /// address, at the first such reset; the record's Neutrino is the owner.
+    VresetAbsent {
+        /// The base address of the reset.
+        addr: u64,
+        /// The Neutrino whose program called `nu.vreset`.
+        from: NeutrinoId,
+    },
 }
 
 /// One warning, with the time and place it was raised.

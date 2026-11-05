@@ -605,6 +605,27 @@ fn a_version_reset_takes_effect_after_the_invokes_before_it() {
     assert_eq!(s.inbound_invoke_peak[sm1.0 as usize], 3);
 }
 
+#[test]
+fn a_version_reset_of_an_address_without_an_entry_warns_at_the_owner() {
+    // sm0 resets an address of sm1's SMEM that no versioned task names:
+    // the VersionReset reaches sm1, changes nothing, and sm1 records the
+    // warning with sm0 as the requester.
+    let b = two_sm(&[]);
+    let (sm0, sm1) = (b.nu("root.gpc0.sm0"), b.nu("root.gpc0.sm1"));
+    let addr = b.memory("root.gpc0.sm1.smem").base + MAT;
+    let mut sim = b.sim;
+    sim.spawn(sm0, move |ctx: NuCtx| async move {
+        ctx.vreset(addr).await;
+    });
+    let s = sim.run();
+    assert_eq!(s.fatal, None);
+    let w: Vec<_> = s.warnings.iter().map(|w| (w.nu, w.warning)).collect();
+    assert_eq!(
+        w,
+        [(sm1, sim_core::SimWarning::VresetAbsent { addr, from: sm0 })]
+    );
+}
+
 /// The fatal error of a run of `program` on sm0 of two_sm.yaml.
 fn fatal_on_sm0(
     b: Built,

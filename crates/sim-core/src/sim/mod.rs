@@ -384,6 +384,10 @@ pub struct Sim {
     /// functional worker.
     thread_timeline: bool,
     open_pending_report: bool,
+    /// The resets of an absent version entry: (time, owner, address,
+    /// requester). At the end, those of an address that never had an entry
+    /// on its owner become warnings.
+    vreset_absent: Vec<(Cycle, NeutrinoId, u64, NeutrinoId)>,
     writers: LastWriters,
     owners: OwnerMap,
     sync_only: Vec<Range>,
@@ -457,6 +461,7 @@ impl Sim {
             late_consumer_check: false,
             thread_timeline: false,
             open_pending_report: true,
+            vreset_absent: Vec::new(),
             writers: LastWriters::default(),
             owners: OwnerMap::default(),
             sync_only: Vec::new(),
@@ -1551,6 +1556,7 @@ impl Sim {
                 },
             });
         }
+        self.warn_vreset_absent();
         // An op that failed after the last look at the worker (2026-10-21:
         // such an error was lost).
         if let Some(e) = late {
@@ -1948,9 +1954,12 @@ impl Sim {
                     }
                     Some(_) => {}
                 }
-                self.nus[nu.0 as usize].tables.vreset(addr);
-                let now = self.now;
-                trace!(self, t => t.entry_close(&TableEntry::new(nu, Table::Versions, addr), now));
+                if self.nus[nu.0 as usize].tables.vreset(addr) {
+                    let now = self.now;
+                    trace!(self, t => t.entry_close(&TableEntry::new(nu, Table::Versions, addr), now));
+                } else {
+                    self.vreset_absent.push((self.now, nu, addr, nu));
+                }
                 // A version table entry freed: forwarded invokes that wait
                 // for one can enter.
                 self.unstall(nu);
@@ -2868,6 +2877,25 @@ impl Sim {
                     ExecutionWaiter::NoPe(t) => self.issue_no_pe(nu, t),
                 }
             }
+        }
+    }
+
+    /// A `VresetAbsent` warning per owner and address that never had a
+    /// version entry, at its first reset.
+    fn warn_vreset_absent(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        for (time, owner, addr, from) in std::mem::take(&mut self.vreset_absent) {
+            if self.nus[owner.0 as usize].tables.had_version_entry(addr)
+                || !seen.insert((owner, addr))
+            {
+                continue;
+            }
+            self.stats.warnings.push(WarningRec {
+                time,
+                nu: owner,
+                gid: None,
+                warning: SimWarning::VresetAbsent { addr, from },
+            });
         }
     }
 

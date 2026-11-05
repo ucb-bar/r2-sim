@@ -40,7 +40,7 @@
 //! everywhere a base without an entry reads as 0, as without epochs.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::addr::Range;
 use crate::dst::{Dst, FULL_MASK};
@@ -537,6 +537,9 @@ pub struct DepTables {
     /// Pending entries by key.
     pending_keys: HashMap<Dep, PendingId>,
     versions: HashMap<u64, VersionEntry>,
+    /// Every base address that had a version entry since the tables were
+    /// built (a reset of the table does not clear it).
+    version_bases: HashSet<u64>,
     waits: Slab<u32>,
     inbound_refs: Slab<InboundRef>,
     scoreboard_len: usize,
@@ -570,6 +573,7 @@ impl DepTables {
             pending: Slab::default(),
             pending_keys: HashMap::new(),
             versions: HashMap::new(),
+            version_bases: HashSet::new(),
             waits: Slab::default(),
             inbound_refs: Slab::default(),
             scoreboard_len: 0,
@@ -954,6 +958,7 @@ impl DepTables {
                 },
             );
             self.version_peak = self.version_peak.max(self.versions.len());
+            self.version_bases.insert(spec.dst.base);
             self.in_flight.insert((spec.dst.base, v), task);
             self.record_produced(spec.dst.base, v);
         }
@@ -1072,6 +1077,7 @@ impl DepTables {
                     },
                 );
                 self.version_peak = self.version_peak.max(self.versions.len());
+                self.version_bases.insert(addr);
             }
         }
         self.record_produced(addr, v);
@@ -1079,11 +1085,17 @@ impl DepTables {
     }
 
     /// `nu.vreset` (local or from a `VersionReset` message): frees the entry of
-    /// base address `addr`; an absent entry is a no-op. A producer still in
-    /// the tables keeps resolving its consumers by its own entry. The epoch
-    /// does not change.
-    pub fn vreset(&mut self, addr: u64) {
-        self.versions.remove(&addr);
+    /// base address `addr`; false when the table has no entry of `addr`
+    /// (nothing changes). A producer still in the tables keeps resolving its
+    /// consumers by its own entry. The epoch does not change.
+    pub fn vreset(&mut self, addr: u64) -> bool {
+        self.versions.remove(&addr).is_some()
+    }
+
+    /// True when `addr` had a version entry at some time since the tables
+    /// were built.
+    pub fn had_version_entry(&self, addr: u64) -> bool {
+        self.version_bases.contains(&addr)
     }
 
     /// `nu.vreset_all`: clears the version table. The epoch does not

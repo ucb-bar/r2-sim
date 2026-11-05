@@ -1359,15 +1359,20 @@ impl Sim {
             let (entry, desc) = match n.inbound.pop_front().expect("inbound entry") {
                 Inbound::Invoke(entry, desc) => (entry, desc),
                 Inbound::VReset { from, seq, addr } => {
-                    // Frees the version entry of its base (absent: no-op);
-                    // needs no other resource.
-                    self.nus[nu.0 as usize].tables.vreset(addr);
+                    // Frees the version entry of its base (absent: a
+                    // candidate for a warning at the end); needs no other
+                    // resource.
+                    let freed = self.nus[nu.0 as usize].tables.vreset(addr);
                     moved = true;
                     let now = self.now;
-                    trace!(self, t => t.entry_close(&TableEntry {
-                        peer: Some(from),
-                        ..TableEntry::new(nu, Table::Versions, addr)
-                    }, now));
+                    if freed {
+                        trace!(self, t => t.entry_close(&TableEntry {
+                            peer: Some(from),
+                            ..TableEntry::new(nu, Table::Versions, addr)
+                        }, now));
+                    } else {
+                        self.vreset_absent.push((now, nu, addr, from));
+                    }
                     trace!(self, t => t.entry_close(&TableEntry {
                         flags: tr::INVOKE_VRESET,
                         ..TableEntry::new(nu, Table::InboundInvokes, inbound_id(from, seq))

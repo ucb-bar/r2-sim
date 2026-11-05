@@ -722,6 +722,7 @@ fn warning_counts(stats: &Stats) -> BTreeMap<String, u64> {
             SimWarning::Race { .. } => "Race".into(),
             SimWarning::LateConsumer { .. } => "LateConsumer".into(),
             SimWarning::NullRead { .. } => "NullRead".into(),
+            SimWarning::VresetAbsent { .. } => "VresetAbsent".into(),
         };
         *warnings.entry(k).or_insert(0) += 1;
     }
@@ -788,6 +789,19 @@ fn print_summary(out: &Out, stats: &Stats, nodes: &[String]) {
         println!(
             "warning NullRead: {} in all (the first {NULL_READS_SHOWN} above)",
             null_reads.len()
+        );
+    }
+    let absent = stats.warnings.iter().find_map(|w| match w.warning {
+        SimWarning::VresetAbsent { addr, from } => Some((w, addr, from)),
+        _ => None,
+    });
+    if let Some((w, addr, from)) = absent {
+        println!(
+            "warning VresetAbsent ({} in all; the first at cycle {} on {}): a vreset from {} of {addr:#x}, which never had a version table entry",
+            out.warnings.get("VresetAbsent").copied().unwrap_or(0),
+            w.time,
+            nodes[w.nu.0 as usize],
+            nodes[from.0 as usize]
         );
     }
     match &stats.fatal {

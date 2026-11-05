@@ -371,6 +371,102 @@ fn version_and_vreset_reset_the_counter() {
     assert_eq!(s.version_peak, vec![1]);
 }
 
+/// Two bases of the SMEM, each written with one bound and then with
+/// another: A at offset 0 (8 KiB, then 16 KiB) and B at 32 KiB (16 KiB,
+/// then 8 KiB). Between the two writes the program waits for both and
+/// resets the bases in `resets`. The fatal error of the run, if any.
+fn rebound(resets: &'static [u64]) -> Option<sim_core::Fatal> {
+    let n = node(Knobs {
+        dma_latency: 0,
+        ..Knobs::default()
+    });
+    let first = [n.dma(0, 0, KB8), n.dma(0, 4 * KB8, 2 * KB8)];
+    let second = [n.dma(0, 0, 2 * KB8), n.dma(0, 4 * KB8, KB8)];
+    let mut sim = n.sim;
+    sim.spawn(n.nu, move |ctx: sim_core::NuCtx| async move {
+        for d in first {
+            let h = ctx.invoke(d).await;
+            ctx.wait(h.addr, h.version).await;
+        }
+        for &off in resets {
+            ctx.vreset(common::SMEM + off).await;
+        }
+        for d in second {
+            let h = ctx.invoke(d).await;
+            assert_eq!(h.version, 1, "a reset base starts again");
+            ctx.wait(h.addr, h.version).await;
+        }
+    });
+    sim.run().fatal
+}
+
+#[test]
+fn a_vreset_frees_the_entry_of_its_own_base_only() {
+    // Both bases reset: the second writes take their new bounds.
+    assert_eq!(rebound(&[0, 4 * KB8]), None);
+    // A reset only: B's entry keeps its bound, and its second write stops
+    // the run (the case of a program that resets one of its bases).
+    let f = rebound(&[0]).expect("fatal");
+    let b = smem(4 * KB8, 2 * KB8);
+    assert_eq!(
+        f.error,
+        FatalError::Dep(DepError::BaseConflict {
+            base: b.base,
+            bound: b.bound,
+            new_bound: b.base + KB8,
+            mask: u32::MAX,
+            new_mask: u32::MAX,
+        })
+    );
+    // No reset: A's second write stops the run first.
+    let f = rebound(&[]).expect("fatal");
+    assert!(
+        matches!(f.error, FatalError::Dep(DepError::BaseConflict { base, .. }) if base == common::SMEM),
+        "{f:?}"
+    );
+}
+
+#[test]
+fn a_vreset_of_an_address_that_never_had_an_entry_is_a_warning() {
+    // A reset of 0 before its first versioned write (no entry yet, one
+    // later: no warning), the write of [0, 8 KiB), then two resets of 512
+    // (never a base: one warning, at the first) and one of 0 (the base);
+    // the run goes on.
+    let n = node(Knobs {
+        dma_latency: 0,
+        ..Knobs::default()
+    });
+    let d = n.dma(0, 0, KB8);
+    let nu = n.nu;
+    let mut sim = n.sim;
+    sim.spawn(n.nu, move |ctx: sim_core::NuCtx| async move {
+        ctx.vreset(common::SMEM).await;
+        let h = ctx.invoke(d).await;
+        ctx.wait(h.addr, h.version).await;
+        ctx.vreset(common::SMEM + 512).await;
+        ctx.vreset(common::SMEM + 512).await;
+        ctx.vreset(common::SMEM).await;
+    });
+    let s = sim.run();
+    assert_eq!(s.fatal, None);
+    let absent: Vec<_> = s
+        .warnings
+        .iter()
+        .filter(|w| matches!(w.warning, SimWarning::VresetAbsent { .. }))
+        .collect();
+    assert_eq!(absent.len(), 1, "{:?}", s.warnings);
+    assert_eq!(
+        (absent[0].nu, absent[0].warning),
+        (
+            nu,
+            SimWarning::VresetAbsent {
+                addr: common::SMEM + 512,
+                from: nu
+            }
+        )
+    );
+}
+
 #[test]
 fn a_full_version_table_is_fatal_for_a_local_invoke() {
     // Version capacity 16: the 17th versioned range stops the run.
