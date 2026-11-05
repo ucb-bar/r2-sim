@@ -498,7 +498,13 @@ fn the_deadlock_detector_fires_on_a_cycle() {
     });
     let s = sim.run();
     let f = s.fatal.expect("fatal");
-    let FatalError::Deadlock { tables, stages, .. } = f.error else {
+    let FatalError::Deadlock {
+        tables,
+        stages,
+        full,
+        ..
+    } = f.error
+    else {
         panic!("{f:?}");
     };
     let t1 = &tables[sm1.0 as usize];
@@ -507,6 +513,53 @@ fn the_deadlock_detector_fires_on_a_cycle() {
     assert_eq!(stages.len(), 1, "{stages:?}");
     assert_eq!(stages[0].stage, "root.gpc0.sm1.smcbus_to_clcbus.ba.invoke");
     assert_eq!(stages[0].messages, 1);
+    // The full tables: sm1's scoreboard (T), for which M1 waits at the
+    // head of the inbound invoke table, and the inbound invoke table (M1),
+    // for which M2 waits in the channel.
+    let full: Vec<_> = full
+        .iter()
+        .map(|t| (t.nu, t.table, t.used, t.capacity, t.waiting))
+        .collect();
+    assert_eq!(
+        full,
+        [
+            (sm1, "scoreboard", 1, 1, 1),
+            (sm1, "inbound_invokes", 1, 1, 1)
+        ]
+    );
+}
+
+#[test]
+fn a_deadlock_names_a_full_version_table_and_its_waiting_invokes() {
+    // sm1: one version table entry. sm0's M1 (base 1) takes it, M2 and M3
+    // (bases 2 and 3) wait in sm1's inbound invoke table for an entry that
+    // nothing frees, and sm0 waits for M3: a deadlock whose report names
+    // sm1's version table with the 2 invokes that wait.
+    let b = built_with(&["versions=1"]);
+    let (sm0, sm1) = (b.nu("root.gpc0.sm0"), b.nu("root.gpc0.sm1"));
+    let s1 = b.memory("root.gpc0.sm1.smem").base;
+    let at = |i: u64| Range::from_len(s1 + i * MAT, MAT);
+    let ms: Vec<Descriptor> = (1..=3)
+        .map(|i| matmul(&b, "root.gpc0.sm1.atlas", at(i), vec![]).with_inferred_version(1))
+        .collect();
+    let last = at(3).base;
+    let mut sim = b.sim;
+    sim.spawn(sm0, move |ctx: NuCtx| async move {
+        for m in ms {
+            ctx.invoke(m).await;
+        }
+        ctx.wait(last, 1).await;
+    });
+    let s = sim.run();
+    let f = s.fatal.expect("fatal");
+    let FatalError::Deadlock { full, .. } = f.error else {
+        panic!("{f:?}");
+    };
+    let full: Vec<_> = full
+        .iter()
+        .map(|t| (t.nu, t.table, t.used, t.capacity, t.waiting))
+        .collect();
+    assert_eq!(full, [(sm1, "versions", 1, 1, 2)]);
 }
 
 #[test]

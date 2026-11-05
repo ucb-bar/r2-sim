@@ -30,11 +30,17 @@
 //! JAL and JALR; a new hart per program start) without the start code's
 //! call of the program function.
 //!
-//! Two CSRs are controls of r2-sim, not of the Neutrino ISA (nu-abi
-//! `insn::mark` and `insn::cache_flush`): a write of an id to CSR 0x8C0 is
-//! a phase mark named by the id in decimal (`NuCtx::mark`), and a write to
-//! CSR 0x8C1 empties the cache of the DRAM (`NuCtx::cache_flush`). Both are
-//! write-only.
+//! Three CSRs are controls of r2-sim, not of the Neutrino ISA (no hardware
+//! has them): a write of an id to CSR 0x8C0 is a phase mark named by the id
+//! in decimal (`NuCtx::mark`; nu-abi `insn::mark`), and a write to CSR
+//! 0x8C1 empties the cache of the DRAM (`NuCtx::cache_flush`; nu-abi
+//! `insn::cache_flush`); both are write-only. CSR 0x8C2 is the simulated
+//! cycle: a read gives the current cycle (`NuCtx::now`, after the cycles of
+//! the instructions before it: the cycle that a mark at that point
+//! records), and a write of T stalls the hart until cycle T (`NuCtx::until`:
+//! no cost, no instructions, the Neutrino goes on; a T that has passed does
+//! not stall). `csrrw rd, 0x8c2, rs1` with rd not x0 reads before the
+//! stall.
 //!
 //! An illegal instruction, an unknown CSR, a read of a write-only CSR,
 //! `ecall`, `ebreak`, a fetch outside the IMEM, a store into the IMEM, a
@@ -43,7 +49,9 @@
 
 use std::rc::Rc;
 
-use nu_iss::{decode as decode_insn, Bus, Event, Fault, Hart, Inst, CSR_CACHE_FLUSH, CSR_MARK};
+use nu_iss::{
+    decode as decode_insn, Bus, Event, Fault, Hart, Inst, CSR_CACHE_FLUSH, CSR_MARK, CSR_SIM_CYCLE,
+};
 use nu_model::{Addr, NeutrinoId, Range};
 use sim_core::{abi, Args, Built, CoreMem, Descriptor, NuCtx, OpcodeId, ProgramName, ScalarCosts};
 
@@ -323,6 +331,9 @@ fn batch(
                     CSR_MARK | CSR_CACHE_FLUSH => {
                         format!("CSR {csr:#x} is write-only (csrrw or csrrwi with rd = x0)")
                     }
+                    CSR_SIM_CYCLE => format!(
+                        "CSR {csr:#x} is read with csrrs or csrrc and x0, and written with csrrw or csrrwi"
+                    ),
                     _ => format!("unknown CSR {csr:#x}"),
                 };
                 return Stop::Fault { pc, msg };
@@ -539,6 +550,12 @@ impl RvProgram {
                 // flush of the cache of the DRAM.
                 Stop::Event(Event::Mark { id, .. }) => ctx.mark(&id.to_string()).await,
                 Stop::Event(Event::CacheFlush { .. }) => ctx.cache_flush().await,
+                Stop::Event(Event::SimCycle { rd, until, .. }) => {
+                    hart.set(rd, ctx.now(), 0);
+                    if let Some(t) = until {
+                        ctx.until(t).await;
+                    }
+                }
             }
         }
     }

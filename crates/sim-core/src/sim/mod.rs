@@ -134,7 +134,8 @@ pub(super) struct Entered {
 /// table.
 pub(super) enum EnterFail {
     Stall(Stall, Box<Descriptor>),
-    Refused(Box<Descriptor>),
+    /// The table that has no room (a name of [`crate::stats::FullTable`]).
+    Refused(&'static str, Box<Descriptor>),
     Fatal(FatalError),
 }
 
@@ -236,6 +237,9 @@ struct Neutrino {
     /// scoreboard entry or for issue headroom, and `VersionReset`s waiting
     /// for their turn, in arrival order.
     inbound: VecDeque<Inbound>,
+    /// The table that refused the head of the inbound invoke table, while
+    /// it waits there (a deadlock report).
+    refused: Option<&'static str>,
     /// The most entries the inbound invoke table held at once.
     inbound_peak: usize,
     /// A `DrainInbound` event is queued.
@@ -970,6 +974,7 @@ impl Sim {
             table_stall_since: None,
             outbound_peak: 0,
             inbound: VecDeque::new(),
+            refused: None,
             inbound_peak: 0,
             drain_scheduled: false,
             core,
@@ -1596,6 +1601,7 @@ impl Sim {
             .iter()
             .map(|n| n.tables.scoreboard_peak())
             .collect();
+        self.stats.nodes = self.nus.iter().map(|n| n.cfg.name.clone()).collect();
         self.stats.version_peak = self.nus.iter().map(|n| n.tables.version_peak()).collect();
         self.stats.tables_at_end = self.table_states();
         for n in &self.nus {
@@ -1730,7 +1736,7 @@ impl Sim {
             Request::Load { .. } => c.load,
             Request::Store { .. } => c.store,
             Request::Spawn { .. } => c.spawn,
-            Request::Mark(_) | Request::CacheFlush => 0,
+            Request::Mark(_) | Request::CacheFlush | Request::Until(_) => 0,
             Request::Fail(_) => unreachable!("a failure stops the run before its cost"),
         };
         // An invoke's cost is its task's (trace-raw 1.6), named by the
@@ -1747,7 +1753,11 @@ impl Sim {
         if desc > 0 {
             self.charge(r, desc, who);
         }
-        let end = self.charge(r, cost, who);
+        // A sleep uses no resource: the program goes on at its cycle.
+        let end = match req {
+            Request::Until(t) => t.max(self.now),
+            _ => self.charge(r, cost, who),
+        };
         let n = &mut self.nus[nu.0 as usize];
         n.call = (req.name(), req.key());
         n.op = Some(req);
@@ -1965,7 +1975,7 @@ impl Sim {
                 self.unstall(nu);
                 self.respond(nu, Response::Done);
             }
-            Request::Cycles(_) => self.respond(nu, Response::Done),
+            Request::Cycles(_) | Request::Until(_) => self.respond(nu, Response::Done),
             Request::CacheFlush => {
                 let now = self.now;
                 for c in &mut self.caches {
@@ -2520,7 +2530,7 @@ impl Sim {
                 }
             }
             Err(EnterFail::Stall(why, desc)) => self.stall(nu, Request::Invoke(*desc), why),
-            Err(EnterFail::Refused(_)) => unreachable!("a local invoke is never refused"),
+            Err(EnterFail::Refused(..)) => unreachable!("a local invoke is never refused"),
             Err(EnterFail::Fatal(e)) => self.fatal(nu, None, e),
         }
     }
@@ -2607,7 +2617,7 @@ impl Sim {
         }
         if reqs.free() < remote.len() {
             return Err(if forwarded {
-                EnterFail::Refused(Box::new(desc))
+                EnterFail::Refused("outbound_deps", Box::new(desc))
             } else {
                 EnterFail::Stall(Stall::OutboundDeps, Box::new(desc))
             });
@@ -2639,11 +2649,19 @@ impl Sim {
         let inv = match tables.invoke(spec, remote.len() as u32) {
             Ok(inv) => inv,
             Err(
-                DepError::ScoreboardFull
+                e @ (DepError::ScoreboardFull
                 | DepError::PendingFull
                 | DepError::NoHeadroom
-                | DepError::VersionsFull,
-            ) if forwarded => return Err(EnterFail::Refused(Box::new(desc))),
+                | DepError::VersionsFull),
+            ) if forwarded => {
+                let table = match e {
+                    DepError::PendingFull => "pending",
+                    DepError::VersionsFull => "versions",
+                    DepError::NoHeadroom => "issue_headroom",
+                    _ => "scoreboard",
+                };
+                return Err(EnterFail::Refused(table, Box::new(desc)));
+            }
             Err(DepError::NoHeadroom) => {
                 return Err(EnterFail::Stall(Stall::Headroom, Box::new(desc)))
             }

@@ -1,7 +1,8 @@
 //! The CSRs of r2-sim for RV programs (not the Neutrino ISA): a write of
 //! CSR 0x8C0 is a phase mark named by its id, a write of CSR 0x8C1 empties
-//! the cache of the DRAM; a read of either is an error. And the option
-//! `global.rv_instruction_costs: zero`.
+//! the cache of the DRAM; a read of either is an error. CSR 0x8C2 is the
+//! simulated cycle: a read gives it, a write stalls until a cycle. And the
+//! option `global.rv_instruction_costs: zero`.
 
 mod common;
 
@@ -11,6 +12,7 @@ use sim_core::{build_config, build_config_file, ProfileRegistry};
 
 const MARK: u32 = 0x8c0;
 const FLUSH: u32 = 0x8c1;
+const CYCLE: u32 = 0x8c2;
 
 #[test]
 fn a_mark_is_a_phase_mark_named_by_its_id() {
@@ -36,6 +38,97 @@ fn a_mark_is_a_phase_mark_named_by_its_id() {
         .map(|m| (m.name.as_str(), m.time))
         .collect();
     assert_eq!(marks, [("5", 3), ("7", 7)]);
+}
+
+/// The values of `regs` registers that the program stored at offset
+/// 0x500, 0x508, ... of the root's data scratch (`STORE`, after the base
+/// of the data scratch is loaded into t0 from the first constant).
+fn stored(r: &common::Run, regs: usize) -> Vec<u64> {
+    (0..regs)
+        .map(|i| u64::from_le_bytes(r.scratch[0x500 + 8 * i..0x508 + 8 * i].try_into().unwrap()))
+        .collect()
+}
+
+/// The base of the root's data scratch on two_p.
+fn scratch_base() -> u64 {
+    let b = two_p();
+    let at = nu_rv::Abi::new(&b)
+        .node(NeutrinoId(0))
+        .scratch
+        .clone()
+        .unwrap();
+    at.base
+}
+
+#[test]
+fn the_cycle_csr_reads_the_simulated_cycle_and_a_write_stalls_until_a_cycle() {
+    // t0 = the cycle (after the csrr itself: 1 cycle, so 1); a mark there
+    // records the same cycle (the next instruction's mark, 1 cycle on);
+    // a write of t0 + 1000 stalls until that cycle; the next read is 1
+    // cycle after it. A write of a passed cycle (t0) does not stall: the
+    // read after it is 2 cycles on (the write and the read).
+    let code = [
+        rv::csrr(rv::A0, CYCLE),
+        rv::csrw(MARK, rv::ZERO),
+        rv::addi(rv::A1, rv::A0, 1000),
+        rv::csrw(CYCLE, rv::A1),
+        rv::csrr(rv::T1, CYCLE),
+        rv::csrw(CYCLE, rv::A0),
+        rv::csrr(rv::T2, CYCLE),
+        rv::ld(rv::T0, rv::ZERO, common::CONST),
+        rv::sd(rv::A0, rv::T0, 0x500),
+        rv::sd(rv::T1, rv::T0, 0x508),
+        rv::sd(rv::T2, rv::T0, 0x510),
+        rv::exit(),
+    ];
+    let mut b = two_p();
+    b.sim.set_marks(true);
+    let r = run_on(
+        b,
+        &image(&code, &[scratch_base()]),
+        &[],
+        nu_rv::DEFAULT_LIMIT,
+    );
+    assert_eq!(r.stats.fatal, None);
+    let [t0, t1, t2] = stored(&r, 3).try_into().unwrap();
+    assert_eq!(t0, 1);
+    assert_eq!(r.stats.marks[0].time, t0 + 1);
+    assert_eq!(t1, t0 + 1000 + 1);
+    assert_eq!(t2, t1 + 2);
+}
+
+#[test]
+fn a_write_and_read_of_the_cycle_csr_reads_before_the_stall() {
+    // csrrw t1, 0x8c2, a1 with a1 = t0 + 500: t1 is the cycle before the
+    // stall; the next read is after it.
+    let csrrw =
+        |rd: u32, csr: u32, rs1: u32| (csr << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x73;
+    let code = [
+        rv::csrr(rv::A0, CYCLE),
+        rv::addi(rv::A1, rv::A0, 500),
+        csrrw(rv::T1, CYCLE, rv::A1),
+        rv::csrr(rv::T2, CYCLE),
+        rv::ld(rv::T0, rv::ZERO, common::CONST),
+        rv::sd(rv::A0, rv::T0, 0x500),
+        rv::sd(rv::T1, rv::T0, 0x508),
+        rv::sd(rv::T2, rv::T0, 0x510),
+        rv::exit(),
+    ];
+    let r = run(&image(&code, &[scratch_base()]), &[]);
+    assert_eq!(r.stats.fatal, None);
+    let [t0, before, after] = stored(&r, 3).try_into().unwrap();
+    assert_eq!((before, after), (t0 + 2, t0 + 500 + 1));
+}
+
+#[test]
+fn a_set_or_clear_of_bits_of_the_cycle_csr_is_an_error() {
+    // csrrs a0, 0x8c2, a1: a read that sets bits.
+    let code = [(CYCLE << 20) | (rv::A1 << 15) | (2 << 12) | (rv::A0 << 7) | 0x73];
+    let e = fatal(&run(&image(&code, &[]), &[]));
+    assert!(
+        e.contains("root: pc 0x4: CSR 0x8c2 is read with csrrs or csrrc and x0"),
+        "{e}"
+    );
 }
 
 #[test]

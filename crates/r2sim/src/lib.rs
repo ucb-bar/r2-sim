@@ -840,6 +840,7 @@ fn print_deadlock(stats: &Stats, nodes: &[String]) {
         idle,
         programs,
         stages,
+        full,
         ..
     } = &f.error
     else {
@@ -851,6 +852,21 @@ fn print_deadlock(stats: &Stats, nodes: &[String]) {
         f.time,
         name(f.nu)
     );
+    for t in full {
+        let table = match t.table {
+            "versions" => "version table",
+            "pending" => "pending table",
+            "scoreboard" => "scoreboard",
+            _ => "inbound invoke table",
+        };
+        println!(
+            "  full {table} on {}: {} of {} entries; {} requests wait for an entry",
+            name(t.nu),
+            t.used,
+            t.capacity,
+            t.waiting
+        );
+    }
     for p in programs {
         let on = match (p.key, p.owner) {
             (Some(k), Some(o)) => format!(" on {} owned by {}", key_name(&k), name(o)),

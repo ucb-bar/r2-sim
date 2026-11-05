@@ -315,6 +315,14 @@ fn execute(mut mem: Flat, entry: u64) -> (Outcome, Hart) {
             Some(Event::Epoch { epoch, .. }) => versions.set_epoch(epoch),
             // The simulator's controls have no effect on the ISA tests.
             Some(Event::Mark { .. } | Event::CacheFlush { .. }) => Ok(()),
+            // No simulated time here: a read of the simulated cycle gives
+            // the instructions retired (as `rdcycle`), and a write does not
+            // stall.
+            Some(Event::SimCycle { rd, .. }) => {
+                let retired = hart.retired;
+                hart.set(rd, retired, 0);
+                Ok(())
+            }
         };
         if let Err(e) = result {
             return (Outcome::Error(format!("pc {pc:#x}: {e}")), hart);

@@ -51,8 +51,8 @@ pub use resource::{
 pub use sim::cache::{CacheCounts, CacheFlush, CacheStats};
 pub use sim::{Flow, Sim, MESSAGE_KINDS};
 pub use stats::{
-    Blocked, BlockedProgram, ChunkRec, Fatal, FatalError, LoadRec, OpenPendingRec, SimWarning,
-    Stall, Stats, TableState, TaskTimeline, ThreadRecord, WarningRec,
+    Blocked, BlockedProgram, ChunkRec, Fatal, FatalError, FullTable, LoadRec, OpenPendingRec,
+    SimWarning, Stall, Stats, TableState, TaskTimeline, ThreadRecord, WarningRec,
 };
 pub use store::{Store, StoreBlock};
 pub use time::{Cycle, Ratio};

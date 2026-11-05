@@ -468,6 +468,37 @@ fn a_vreset_of_an_address_that_never_had_an_entry_is_a_warning() {
 }
 
 #[test]
+fn a_sleep_costs_nothing_and_the_tasks_go_on() {
+    // The program invokes A (DMA, done at 468 as in matmul_end_to_end),
+    // sleeps until 5000 and waits for A: A completes during the sleep, the
+    // program goes on at 5000, and the scalar core is busy only for the
+    // invoke (8) and the wait (2). A sleep until a passed cycle returns at
+    // once.
+    let n = node(Knobs::default());
+    let a = smem(0, KB8);
+    let da = n.dma(0, 0, KB8);
+    let mut sim = n.sim;
+    sim.spawn(n.nu, move |ctx: sim_core::NuCtx| async move {
+        ctx.invoke(da).await;
+        ctx.until(5000).await;
+        assert_eq!(ctx.now(), 5000);
+        ctx.until(100).await;
+        assert_eq!(ctx.now(), 5000);
+        ctx.wait(a.base, 1).await;
+        assert_eq!(ctx.now(), 5002);
+    });
+    let s = sim.run();
+    assert_eq!(s.fatal, None);
+    assert_eq!(s.tasks[0].complete, Some(468));
+    let scalar = s
+        .resources
+        .iter()
+        .find(|r| r.name.ends_with("scalar"))
+        .expect("the scalar resource");
+    assert_eq!(scalar.busy_cycles, 8 + 2);
+}
+
+#[test]
 fn a_full_version_table_is_fatal_for_a_local_invoke() {
     // Version capacity 16: the 17th versioned range stops the run.
     let n = node(Knobs::default());

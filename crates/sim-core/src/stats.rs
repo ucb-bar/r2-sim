@@ -149,7 +149,30 @@ pub enum FatalError {
         stages: Vec<StageState>,
         /// Every program that has not returned.
         programs: Vec<BlockedProgram>,
+        /// Every full version, pending, scoreboard and inbound invoke
+        /// table.
+        full: Vec<FullTable>,
     },
+}
+
+/// A Neutrino table that is full at a deadlock, and the requests that wait
+/// for one of its entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct FullTable {
+    /// The Neutrino.
+    pub nu: NeutrinoId,
+    /// `versions`, `pending`, `scoreboard` or `inbound_invokes`.
+    pub table: &'static str,
+    /// Entries in use.
+    pub used: usize,
+    /// The table's capacity.
+    pub capacity: usize,
+    /// Requests that wait for an entry: for `inbound_invokes`, the invokes
+    /// and `VersionReset`s to the Neutrino in the channel or held after a
+    /// reject; for another table, the forwarded invokes in the inbound
+    /// invoke table when this table refused its head, and a program
+    /// stalled on the scoreboard.
+    pub waiting: usize,
 }
 
 /// A program that has not returned, and what it waits on (a deadlock
@@ -408,6 +431,10 @@ pub struct Stats {
     /// The most outbound invoke table entries in use at once, per
     /// Neutrino (under ticket flow: requests not yet acknowledged).
     pub outbound_invoke_peak: Vec<usize>,
+    /// The node name of each Neutrino, by Neutrino id (the dotted path of
+    /// `--set`, for example `root.gpc0.sm3`): the index of the lists per
+    /// Neutrino.
+    pub nodes: Vec<String>,
     /// The most scoreboard entries held at once, per Neutrino.
     pub scoreboard_peak: Vec<usize>,
     /// The most version table entries held at once, per Neutrino.

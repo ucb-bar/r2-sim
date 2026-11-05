@@ -8,11 +8,17 @@
 //! 0xFC1 (the instruction `epoch`) sets [`Hart::epoch`] and also returns an
 //! [`Event`], so that the Neutrino model changes its epoch.
 //!
-//! Two write-only CSRs are controls of the simulator, not of the Neutrino
-//! ISA: a write of CSR 0x8C0 is a phase mark ([`Event::Mark`]) and a write
-//! of CSR 0x8C1 empties the cache of the DRAM ([`Event::CacheFlush`]).
-//! Only `csrrw` and `csrrwi` with rd = x0, which do not read the CSR,
-//! write them; any other access is [`Fault::Csr`].
+//! Three CSRs are controls of the simulator, not of the Neutrino ISA (no
+//! hardware has them). A write of CSR 0x8C0 is a phase mark
+//! ([`Event::Mark`]) and a write of CSR 0x8C1 empties the cache of the DRAM
+//! ([`Event::CacheFlush`]); only `csrrw` and `csrrwi` with rd = x0, which
+//! do not read the CSR, write them. CSR 0x8C2 is the simulated cycle
+//! ([`Event::SimCycle`]): a read gives the current simulated cycle, and a
+//! write of T stalls the hart until simulated cycle T. It is read with
+//! `csrrs` or `csrrc` with x0 (or their immediate forms with 0), and
+//! written with `csrrw` or `csrrwi` (with rd not x0 the instruction also
+//! reads, before the stall). Any other access to the three is
+//! [`Fault::Csr`].
 //!
 //! Every bit of a register carries a taint bit, and a [`Bus`] keeps taint
 //! for the bytes of its memory. A load from a tainted byte taints the bits
@@ -84,6 +90,17 @@ pub enum Event {
     /// A write to CSR 0x8C1 (`insn::cache_flush`): the simulator empties
     /// the cache of the DRAM.
     CacheFlush { pc: u64 },
+    /// An access to CSR 0x8C2, the simulated cycle (simulator-only). With
+    /// `rd` not 0 the caller writes the current simulated cycle to `rd`
+    /// (the hart does not change it); then, with `until`, the hart stalls
+    /// until simulated cycle `until` (a cycle that has passed: no stall).
+    /// `taint`: the taint of `until`.
+    SimCycle {
+        pc: u64,
+        rd: u8,
+        until: Option<u64>,
+        taint: u64,
+    },
     /// `nu.exit`: the program ends.
     Exit { pc: u64 },
     /// `ebreak` or `ecall`.
@@ -158,6 +175,9 @@ pub const CSR_EPOCH: u16 = 0xfc1;
 pub const CSR_MARK: u16 = 0x8c0;
 /// The simulator's cache flush (write-only).
 pub const CSR_CACHE_FLUSH: u16 = 0x8c1;
+/// The simulated cycle (simulator-only): a read gives it, a write of T
+/// stalls the hart until cycle T.
+pub const CSR_SIM_CYCLE: u16 = 0x8c2;
 const CSR_CYCLE: u16 = 0xc00;
 const CSR_INSTRET: u16 = 0xc02;
 const CSR_MHARTID: u16 = 0xf14;
@@ -324,6 +344,39 @@ impl Hart {
                     Event::Mark { pc, id: src, taint }
                 } else {
                     Event::CacheFlush { pc }
+                });
+            }
+            Csr {
+                f,
+                rd,
+                rs1,
+                uimm,
+                csr: CSR_SIM_CYCLE,
+            } => {
+                // csrrw and csrrwi write (the stall); csrrs and csrrc and
+                // their immediate forms only read, with no bits to set or
+                // clear.
+                let write = matches!(f, 1 | 5);
+                let source = if f >= 5 { uimm } else { rs1 };
+                if !write && source != 0 {
+                    return Err(Fault::Csr {
+                        pc,
+                        csr: CSR_SIM_CYCLE,
+                    });
+                }
+                let (until, taint) = match (write, f) {
+                    (false, _) => (None, 0),
+                    (true, 5) => (Some(uimm as u64), 0),
+                    (true, _) => {
+                        let (v, t) = self.get(rs1);
+                        (Some(v), t)
+                    }
+                };
+                event = Some(Event::SimCycle {
+                    pc,
+                    rd,
+                    until,
+                    taint,
                 });
             }
             Csr {

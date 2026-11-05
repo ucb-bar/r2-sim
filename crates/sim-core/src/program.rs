@@ -95,6 +95,8 @@ pub(crate) enum Request {
     Mark(String),
     /// Empties every cache with no traffic (the `cache` experiment).
     CacheFlush,
+    /// The program sleeps until the cycle (simulator-only; no cost).
+    Until(Cycle),
     /// `spawn_child`; the program travels in the mailbox. `pc`: the spawn
     /// descriptor of an RV program (no `c_desc`).
     Spawn {
@@ -125,6 +127,7 @@ impl Request {
             Request::Store { .. } => "store",
             Request::Mark(_) => "mark",
             Request::CacheFlush => "cache_flush",
+            Request::Until(_) => "until",
             Request::Spawn { .. } => "spawn",
             Request::Fail(_) => "fail",
         }
@@ -538,6 +541,14 @@ impl NuCtx {
         if n > 0 {
             self.cycles(n).await;
         }
+    }
+
+    /// Sleeps until cycle `t` (at once when `t` has passed). It costs
+    /// nothing and uses no resource; the Neutrino goes on (tasks issue and
+    /// complete). A simulator control: no hardware has it (an RV program's
+    /// write of CSR 0x8C2).
+    pub async fn until(&self, t: Cycle) {
+        self.call(Request::Until(t)).await;
     }
 
     /// Records the resource totals under `name` when marks are on

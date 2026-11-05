@@ -1202,10 +1202,15 @@ impl Sim {
     }
 
     /// No issue, no completion and no message moved for the detector's
-    /// cycles, and no PE runs.
+    /// cycles, no PE runs, and no program sleeps until a later cycle.
     fn deadlocked(&self) -> bool {
         let idle = self.now.saturating_sub(self.last_progress);
-        idle > self.livelock && self.pes.iter().all(|p| p.running.is_empty())
+        idle > self.livelock
+            && self.pes.iter().all(|p| p.running.is_empty())
+            && !self
+                .nus
+                .iter()
+                .any(|n| matches!(n.op, Some(Request::Until(t)) if t > self.now))
     }
 
     /// Stops the run as a deadlock with every table and every non-empty
@@ -1215,6 +1220,7 @@ impl Sim {
         let tables = self.table_states();
         let stages = self.stage_states();
         let programs = self.blocked_programs();
+        let full = self.full_tables();
         self.fatal(
             nu,
             None,
@@ -1223,8 +1229,68 @@ impl Sim {
                 tables,
                 stages,
                 programs,
+                full,
             },
         );
+    }
+
+    /// Every full version, pending, scoreboard and inbound invoke table,
+    /// with the requests that wait for one of its entries: for the inbound
+    /// invoke table, the invokes and `VersionReset`s to its Neutrino in the
+    /// channel or held after a reject; for another table, the forwarded
+    /// invokes in the inbound invoke table when it refused the head, and a
+    /// program stalled on the scoreboard.
+    pub(super) fn full_tables(&self) -> Vec<crate::stats::FullTable> {
+        let mut to = vec![0usize; self.nus.len()];
+        for m in self.msgs.iter().flatten() {
+            if matches!(
+                m.kind,
+                MsgKind::Invoke { .. } | MsgKind::VersionReset { .. }
+            ) {
+                to[m.to.0 as usize] += 1;
+            }
+        }
+        for n in &self.nus {
+            for (&owner, q) in &n.held {
+                to[owner as usize] += q.len();
+            }
+        }
+        let mut out = Vec::new();
+        for n in &self.nus {
+            let (t, c) = (&n.tables, n.tables.config());
+            let refused = n
+                .inbound
+                .iter()
+                .filter(|e| matches!(e, Inbound::Invoke(..)))
+                .count();
+            for (table, used, capacity) in [
+                ("versions", t.versions_len(), c.version_capacity),
+                ("pending", t.pending_len(), c.pending_capacity),
+                ("scoreboard", t.scoreboard_len(), c.scoreboard_capacity),
+                ("inbound_invokes", n.inbound.len(), n.cfg.inbound_invokes),
+            ] {
+                if used < capacity {
+                    continue;
+                }
+                let waiting = match table {
+                    "inbound_invokes" => to[n.id.0 as usize],
+                    _ => {
+                        let head = if n.refused == Some(table) { refused } else { 0 };
+                        let stalled = table == "scoreboard"
+                            && n.state == ProgState::Stalled(crate::stats::Stall::Scoreboard);
+                        head + stalled as usize
+                    }
+                };
+                out.push(crate::stats::FullTable {
+                    nu: n.id,
+                    table,
+                    used,
+                    capacity,
+                    waiting,
+                });
+            }
+        }
+        out
     }
 
     /// Opens a remote dependency and sends its `Await`. The caller checked
@@ -1386,6 +1452,7 @@ impl Sim {
             match self.enter_task(nu, desc, entry) {
                 Ok(e) => {
                     moved = true;
+                    self.nus[nu.0 as usize].refused = None;
                     if let (Some(t), Entry::Inbound(call)) = (self.tracer.as_mut(), entry) {
                         let id = inbound_id(call.src, call.seq);
                         let x = TableEntry {
@@ -1399,10 +1466,10 @@ impl Sim {
                         self.on_ready(nu, e.task);
                     }
                 }
-                Err(EnterFail::Refused(desc)) => {
-                    self.nus[nu.0 as usize]
-                        .inbound
-                        .push_front(Inbound::Invoke(entry, *desc));
+                Err(EnterFail::Refused(table, desc)) => {
+                    let n = &mut self.nus[nu.0 as usize];
+                    n.inbound.push_front(Inbound::Invoke(entry, *desc));
+                    n.refused = Some(table);
                     break;
                 }
                 Err(EnterFail::Fatal(e)) => return self.fatal(nu, None, e),
