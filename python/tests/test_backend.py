@@ -26,11 +26,11 @@ def header(opcode, dst, length, keys=0, mask=FULL, flags=1, pe=0):
     return struct.pack("<HHHHQII", opcode, pe, flags, keys, dst // G, length // G, mask)
 
 
-def dma_desc(src, to, n, rows=1, row_bytes=None, src_stride=0, dst_stride=0, dst_len=None):
+def dma_desc(src, to, n, rows=1, row_bytes=None, src_stride=0, dst_stride=0, dst_len=None, dst=None):
     """A DMA (ABI version 3): one row of n bytes, or `rows` rows of
-    `row_bytes` (n = rows x row_bytes)."""
+    `row_bytes` (n = rows x row_bytes); its range at `dst` (default: `to`)."""
     row_bytes = n if row_bytes is None else row_bytes
-    return header(2, to, dst_len or max(G, n)) + struct.pack(
+    return header(2, to if dst is None else dst, dst_len or max(G, n)) + struct.pack(
         "<QQIIII", src, to, row_bytes, rows, src_stride, dst_stride)
 
 
@@ -83,12 +83,12 @@ def test_the_decoder_gives_the_fields_of_the_ops():
 class Run:
     """A backend over one 1 MiB block at BASE (a NumPy array)."""
 
-    def __init__(self, provider="numpy", kernels=None, device="cpu", **entry):
+    def __init__(self, provider="numpy", kernels=None, device="cpu", sync_only=(), **entry):
         self.mem = np.zeros(1 << 20, np.uint8)
         kernels = registry() if kernels is None else kernels
         cfg = {"blocks": [{"base": BASE, "size": len(self.mem), "ptr": self.mem.ctypes.data,
                            "name": "root.mem"}],
-               "sync_only": [], "granule": G, "pes": ["root.atlas"],
+               "sync_only": [list(r) for r in sync_only], "granule": G, "pes": ["root.atlas"],
                "config": {"lib": "libr2_python.so", "provider": provider, "device": device,
                           "kernels": kernels, **entry}}
         self.backend = create(json.dumps(cfg))
@@ -190,6 +190,34 @@ def test_the_opaque_kernel_writes_nothing_and_an_unknown_kernel_is_an_error(prov
     assert not r.mem.any()
     with pytest.raises(FuncError, match="unknown kernel 70"):
         r.apply(vector_desc(BASE, 70, 24, 0x40), block=bytes(range(24)))
+
+
+def test_with_opaque_copy_the_opaque_kernel_copies_its_input_to_its_destination(provider):
+    r = Run(provider, opaque="copy")
+    r.put(BASE + 0x2000, np.arange(64, dtype=np.uint8))
+    # src, ops, bytes_in, bytes_out, latency: min(64, 48) bytes are copied.
+    block = struct.pack("<QIIII", BASE + 0x2000, 7, 64, 48, 0)
+    r.apply(vector_desc(BASE, 0, 24, 0x40), block=block)
+    assert np.array_equal(r.mem[:48], np.arange(48, dtype=np.uint8))
+    assert not r.mem[48:0x2000].any()
+
+
+def test_with_card_stores_a_dma_whose_range_is_a_sync_only_record_writes_its_target(provider):
+    record = (BASE + 0x80000, BASE + 0x81000)
+    desc = dma_desc(BASE, BASE + 0x1000, 64, dst=record[0])
+    with pytest.raises(FuncError, match="outside its dst"):
+        Run(provider, sync_only=[record]).apply(desc, pe=NO_PE)
+    r = Run(provider, sync_only=[record], stores="card")
+    r.put(BASE, np.arange(64, dtype=np.uint8))
+    r.apply(desc, pe=NO_PE)
+    assert np.array_equal(r.mem[0x1000:0x1040], np.arange(64, dtype=np.uint8))
+
+
+def test_an_unknown_opaque_or_stores_value_is_an_error():
+    with pytest.raises(FuncError, match="opaque: none or copy"):
+        Run(opaque="maybe")
+    with pytest.raises(FuncError, match="stores: task or card"):
+        Run(stores="pull")
 
 
 def test_configure_names_each_registry_kernel_without_an_implementation():

@@ -69,7 +69,13 @@ class Registry:
 
 def opaque(t: Task, a: dict) -> None:
     """Kernel 0: a task with a time and no data; it writes nothing (both
-    providers)."""
+    providers). With the plane's opaque copy, it copies min(bytes_in,
+    bytes_out) bytes from `src` to the start of its destination."""
+    n = min(a["bytes_in"], a["bytes_out"])
+    if t.plane.opaque_copy and n and a["src"]:
+        to = t.desc["dst"][0]
+        check_in_dst(t.plane, t.desc, to, n)
+        t.plane.provider.copy(t.plane.memory, a["src"], to, n)
 
 
 class Task:

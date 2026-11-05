@@ -11,7 +11,12 @@ the accumulator per Atlas and C base) and the Muon kernels of `kernels`
 kernel 0 writes nothing) run on the provider of the entry: `provider:
 numpy` (the default), or `provider: torch` with `device: cpu` (the
 default) or `cuda`. `threads` (default 1) is the number of threads of the
-plug-in's thread pools (`threads`)."""
+plug-in's thread pools (`threads`). Two checks for programs that stand for
+a card's kernels with timed stand-ins: `opaque: copy` makes the opaque
+kernel copy min(bytes_in, bytes_out) bytes from its `src` to the start of
+its destination, and `stores: card` lets a DMA whose destination is a
+sync-only record (its completion) write its target, as a card's store
+into global memory does. Both are off by default (`none`, `task`)."""
 
 from __future__ import annotations
 
@@ -35,7 +40,8 @@ class Backend:
             raise FuncError("the configuration has no kernels (the kernel registry)")
         self.thread_count = threads.check(config.get("threads", 1))
         self.plane = Plane(memory, config["kernels"], config.get("provider", "numpy"),
-                           config.get("device", "cpu"))
+                           config.get("device", "cpu"), config.get("opaque", "none"),
+                           config.get("stores", "task"))
         self.pes = pes
         self.config = config
         # The output tile of each PE's Atlas (the halves of split operands).

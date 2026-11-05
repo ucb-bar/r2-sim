@@ -86,7 +86,8 @@ class Memory:
                 return b
         raise FuncError(f"[{addr:#x}, {addr + length:#x}) is not inside one memory block")
 
-    def _is_sync_only(self, addr: int, length: int) -> bool:
+    def is_sync_only(self, addr: int, length: int) -> bool:
+        """True when [addr, addr + length) meets the sync-only space."""
         return any(addr < hi and lo < addr + length for lo, hi in self.sync_only)
 
     def view(self, addr: int, length: int) -> np.ndarray:
@@ -101,7 +102,7 @@ class Memory:
     def target(self, addr: int, length: int) -> np.ndarray | None:
         """The bytes [addr, addr + length) to write, as a view of the block;
         None where a write has no effect (the sync-only space)."""
-        if self._is_sync_only(addr, length):
+        if self.is_sync_only(addr, length):
             return None
         b = self.block(addr, length)
         off = addr - b.base

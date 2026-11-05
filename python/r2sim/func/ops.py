@@ -34,13 +34,17 @@ def size_of(name: str) -> int:
 def dma(plane: Plane, desc: dict) -> None:
     """Copies `bytes` from `src` to `to`, or `rows` rows of `row_bytes`: row
     r from `src + r * src_stride` to `to + r * dst_stride`. Each written row
-    must be inside the task's masked destination."""
+    must be inside the task's masked destination, except with the plane's
+    card stores when the destination is a sync-only record."""
     src, to = desc["src"], desc["to"]
     rows = desc.get("rows", 1)
     n = desc["row_bytes"] if rows > 1 else desc["bytes"]
+    base, bound = desc["dst"]
+    record = plane.card_stores and plane.memory.is_sync_only(base, bound - base)
     for r in range(rows):
         s, d = src + r * desc.get("src_stride", 0), to + r * desc.get("dst_stride", 0)
-        check_in_dst(plane, desc, d, n)
+        if not record:
+            check_in_dst(plane, desc, d, n)
         plane.provider.copy(plane.memory, s, d, n)
 
 
@@ -133,9 +137,10 @@ def matmul(plane: Plane, desc: dict) -> None:
 
 
 def vector(plane: Plane, desc: dict) -> None:
-    """A Muon task: the opaque kernel 0 writes nothing; a kernel of the
-    registry runs on the plane (`kernels`)."""
-    if desc.get("kernel", 0) != 0:
+    """A Muon task: the opaque kernel 0 writes nothing (with the plane's
+    opaque copy, it copies its input); a kernel of the registry runs on the
+    plane (`kernels`)."""
+    if desc.get("kernel", 0) != 0 or plane.opaque_copy:
         plane.kernels.run(plane, desc)
 
 

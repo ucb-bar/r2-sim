@@ -27,8 +27,16 @@ class Plane:
     it holds, keyed by the C base, and the kernels of the registry."""
 
     def __init__(self, memory: Memory, kernels: list[dict] | None = None,
-                 provider: str = "numpy", device: str = "cpu") -> None:
+                 provider: str = "numpy", device: str = "cpu", opaque: str = "none",
+                 stores: str = "task") -> None:
+        if opaque not in ("none", "copy") or stores not in ("task", "card"):
+            raise FuncError(f"opaque: none or copy (not {opaque!r}); stores: task or card (not {stores!r})")
         self.memory = memory
+        # Checks of programs that stand for a card's kernels: an opaque Muon
+        # task copies its input to its output, and a DMA whose destination
+        # is a sync-only record writes its target, as a card's store does.
+        self.opaque_copy = opaque == "copy"
+        self.card_stores = stores == "card"
         self.provider, functions = make_provider(provider, device)
         self.kernels = Registry(kernels or [], provider, functions)
         self.accumulators: dict[int, dict] = {}
