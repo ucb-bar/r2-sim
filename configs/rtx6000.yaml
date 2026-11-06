@@ -26,8 +26,7 @@
 # Not modeled (recorded): the data in flight per GPC, which limits the
 # card's GPC read rate (rtx6000-gpc.yaml); DRAM traffic does not pass
 # through the L2 slice ports (each slice fronts its channels on the card);
-# a random dependent load from the GDDR7 (the card adds about 550 cycles to
-# an L2 hit); the card's remote SMEM in a cluster (DSMEM);
+# the card's remote SMEM in a cluster (DSMEM);
 # MIG is off; 192 SMs stand for 188.
 
 global:
@@ -54,15 +53,23 @@ device:
     - {name: mbus, topology: xbar}
     # The L2 address hash (Radiance 2 spec Section 3.3): linear [128 MiB, 256
     # MiB) to the 64 physical slices at 4 GiB (not at 0: no node owns the
-    # null address, 2026-10-20; the index bits are 8 to 20, so the slices
+    # null address, 2026-10-20; the index bits are 8 to 26, so the slices
     # and offsets are those of [0, 128 MiB)). Slice index bit j is the parity
-    # of the address ANDed with index[j] (the measured hash over bits 8 to
-    # 20: index bit 0 = a8 ^ a14 ^ a17 ^ a19 ^ a20, and so on); the offset
-    # inside the slice is the linear address with the `drop` bits removed.
+    # of the address ANDed with index[j]; the offset inside the slice is the
+    # linear address with the `drop` bits removed. Bits 8 to 20 are the
+    # measured hash (index bit 0 = a8 ^ a14 ^ a17 ^ a19 ^ a20, and so on).
+    # Bits 21 to 26 fold in by a fixed invertible map (random, seed 7): on
+    # the card the bits above 20 add a constant per 2 MiB page (10 distinct
+    # constants in 12 random pages; its function is not measured), so data
+    # at the same offset of two pages go to different slices. Without the
+    # fold every page maps alike, and SMs that read the same offsets of
+    # their own pages meet in the same slices (all SMs reading regions 1
+    # MiB apart, with the GPC limit as data in flight: 2,536 B/cycle
+    # without the fold, 2,754 with it; the card 3,199).
     # Zero latency: the hash is part of the crossbar's address decode.
     - {name: sbus_to_l2bus, topology: link, from: $this.sbus, to: $this.l2bus, latency: 0,
        hash: {range: [0x8000000, 0x10000000], to_range: [0x100000000, 0x108000000],
-              index: [0x1A4100, 0x1F0400, 0x190800, 0x1F5000, 0x136000, 0x1A8000],
+              index: [0x2ba4100, 0x7bf0400, 0x1590800, 0x35f5000, 0x5536000, 0x9a8000],
               drop: [8, 10, 11, 12, 13, 15]}}
     # The GDDR7 channel interleave: linear [32 GiB, 128 GiB) to 64 channels
     # of 1.5 GiB at 128 GiB. On the card each L2 slice fronts its own
@@ -72,7 +79,7 @@ device:
     # same channel group on the same few channels).
     - {name: sbus_to_mbus, topology: link, from: $this.sbus, to: $this.mbus, latency: 0,
        hash: {range: [0x800000000, 0x2000000000], to_range: [0x2000000000, 0x3800000000],
-              index: [0x1A4100, 0x1F0400, 0x190800, 0x1F5000, 0x136000, 0x1A8000],
+              index: [0x2ba4100, 0x7bf0400, 0x1590800, 0x35f5000, 0x5536000, 0x9a8000],
               drop: [8, 10, 11, 12, 13, 15]}}
   memory:
     # L2: 64 contiguous physical slices (banks) of 2 MiB on the L2 clock,
@@ -93,14 +100,16 @@ device:
     # DRAM cycle, 1,709 GB/s) on the DRAM clock, 51/10 of the SM clock
     # (13.35 GHz against 2.617; the card's GDDR7 rates are fixed in GB/s at
     # both lock points). 32 B beats: the channels deliver whole sectors.
-    # Read and write share a channel. Latency 142, the L2's
-    # (2026-10-13): a copy issued ahead acts as a prefetch, and on the card a
-    # sequential bulk copy from the GDDR7 takes the same time as one from
-    # the L2; a random dependent load would see about 550 cycles more.
+    # Read and write share a channel. Latency 689: the L2's 142 and 209 ns
+    # (547 cycles at 2.617 GHz). On the card a dependent load from the GDDR7
+    # costs 550 cycles more than an L2 hit at the boost point and 589 more
+    # at 2.85 GHz. A copy issued ahead hides it: a sequential bulk copy
+    # from the GDDR7 takes as long as one from the L2. A GEMM's stage loads
+    # do not hide it (until 2026-11-06 the latency was the L2's).
     # Named hbm for the builders; programs use the linear range of
     # sbus_to_mbus.
     - {name: hbm, type: dram, addr: [[0x2000000000, 0x3800000000]], banks: 64,
-       bw_bytes: 2, beat_bytes: 32, clock: 51/10, latency: 142, slave: $this.mbus}
+       bw_bytes: 2, beat_bytes: 32, clock: 51/10, latency: 689, slave: $this.mbus}
     - {name: sync, type: sync, addr: [[0x1F0000000, 0x1F1000000]]}
   compute:
     # A copy engine at the device. In Radiance 2 a write into the L2 or the

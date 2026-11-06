@@ -37,8 +37,15 @@
 #   the card's 550 cycles. The TMA unit's own time; the request's way to
 #   the L2 (81 cycles) is the model's request leg since 2026-10-21 (the
 #   calibrated total was 289 before). The other copy sizes are
-#   predictions.
-#   8 transfers in flight; 32 B beats.
+#   predictions. Kernels that load with cp.async or plain loads take the
+#   SM's own load path instead (49 cycles, above): a run of such kernels
+#   sets the engine's latency to 49.
+#   8 transfers in flight; 32 B beats. The engine requests a transfer's
+#   chunks in issue order at the SM link's rate (`request_rate` 32 B/cycle):
+#   the card's copy engine takes copies in order and requests each at its
+#   port's pace (one 16 KiB copy at a time reaches 15.6 B/cycle, two in
+#   flight 30.1). Before 2026-11-06 it requested every chunk of every
+#   transfer at once, and the transfers in flight ended together.
 # * neutrino: the Radiance 2 tables as in sm.yaml; the GPU has no such unit.
 
 fabric:
@@ -61,6 +68,6 @@ compute:
   - {name: atlas3, type: tensor, rate: {bf16: 128, fp8: 256, mxfp4: 512},
      quantize: none, operand_reuse: none, acc_buffer: 0, master: [$this.lbus]}
   - {name: muon, type: vector, rate: {lane_op: 128}, overhead: 20, inflight: 32, master: [$this.lbus, $this.smsbus]}
-  - {name: dma, type: dma, latency: 208, inflight: 8, beat_bytes: 32, master: [$this.lbus, $this.smsbus]}
+  - {name: dma, type: dma, latency: 208, inflight: 8, beat_bytes: 32, request_rate: 32, master: [$this.lbus, $this.smsbus]}
 neutrino: {scoreboard: 128, pending: 256, execution: 256, versions: 256, inbound_refs: 128, inbound_invokes: 64, outbound_deps: 128, outbound_invokes: 32,
            c_invoke: 8, master: [$this.smcbus, $this.lbus, $this.smsbus]}
