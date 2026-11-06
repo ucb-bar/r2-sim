@@ -305,3 +305,256 @@ device:
 "
     )
 }
+
+#[test]
+fn a_round_trip_hold_runs_from_the_request_leaving_the_engine_to_the_data_arriving() {
+    // The same two reads with the pool's hold over the round trip. The
+    // first read's request leaves sm0's engine at its issue, 0; the data
+    // leaves the HBM port at 211 and crosses the link (10 cycles): it
+    // arrives at the engine at 221. Hold [0, 221), 20 cycles more than the
+    // link's [10, 211): the request's trip over the link and the data's.
+    // The second read's request leaves when the room frees, at 221: its
+    // first hop starts the request's 10 cycles and the HBM's 200 later, at
+    // 431, and it holds [221, 442).
+    let s = reads_n(
+        200,
+        ", bw_bytes: 1024, inflight_bytes: 512, inflight_hold: round_trip",
+        2,
+    );
+    let (a, b) = (&s.tasks[0], &s.tasks[1]);
+    assert_eq!(a.chunks[0].start, 210);
+    assert_eq!(b.chunks[0].start, 221 + 10 + 200);
+    let p = pool(&s, POOL);
+    assert_eq!(p.peak, 512);
+    assert_eq!(p.delay_cycles, 431 - 210);
+    assert_eq!(p.held_cycles, 2.0 * 512.0 * 221.0);
+    // The default hold is the link's (as `inflight_hold: link`).
+    let link = reads_n(
+        200,
+        ", bw_bytes: 1024, inflight_bytes: 512, inflight_hold: link",
+        2,
+    );
+    assert_eq!(pool(&link, POOL).held_cycles, 2.0 * 512.0 * 201.0);
+}
+
+#[test]
+fn a_round_trip_load_holds_from_its_request_to_its_data() {
+    // sm0's Neutrino loads 512 B from the HBM: the request takes the link's
+    // 10 cycles, the HBM 200, the data 8 cycles on the HBM port and the
+    // link (the Neutrino's beat of 64 B) and the link's 10 back: a hold of
+    // 228 cycles from the load's issue.
+    let b = node(
+        200,
+        ", bw_bytes: 1024, inflight_bytes: 512, inflight_hold: round_trip",
+    );
+    let sm0 = b.nu("root.sm0");
+    let hbm = b.memory("root.hbm").base;
+    let mut sim = b.sim;
+    sim.set_functional(Box::new(func::Builtin::new()));
+    sim.spawn(sm0, move |ctx: NuCtx| async move {
+        ctx.load(Addr(hbm), 512).await;
+    });
+    let s = sim.run();
+    assert_eq!(s.fatal, None);
+    assert_eq!(pool(&s, POOL).held_cycles, 512.0 * 228.0);
+}
+
+/// A root with an L2 (a scratch of latency `l2`, 4096 B/cycle) and one gpc
+/// whose data link to the root (latency 20, no rate) has the pool
+/// `pool` (bytes, round trip); the gpc has four SMs, each with an SMEM, a
+/// link of 1024 B/cycle and latency 10 to the gpc's bus, and a DMA engine
+/// of latency 50 and 64 transfers.
+fn gpc(l2: u64, pool: u64) -> Built {
+    let sm = |i: u32| {
+        format!(
+            "        - name: sm{i}
+          fabric:
+            - {{name: smsbus}}
+            - {{name: smcbus, control: true}}
+            - {{name: smsbus_to_clsbus, topology: link, from: $this.smsbus, to: $parent.clsbus, bw_bytes: 1024, latency: 10}}
+            - {{name: smcbus_to_clcbus, topology: link, from: $this.smcbus, to: $parent.clcbus, bw_bytes: 128, control: true}}
+          memory:
+            - {{name: smem, type: scratch, addr: [[0x0, 0x40000]], bw_bytes: 1024, slave: [$this.smsbus]}}
+            - {{name: sync, type: sync, addr: [[0xF00000, 0x1000000]]}}
+          compute:
+            - {{name: dma, type: dma, latency: 50, inflight: 64, beat_bytes: 1024, master: [$this.smsbus]}}
+          neutrino: {{c_invoke: 0, c_base: 0, c_dep: 0, c_word: 0}}
+"
+        )
+    };
+    let text = format!(
+        "global:
+  neutrino_granule: 512
+  address: {{fields: [{{name: gpc, bits: 2}}, {{name: sm, bits: 3}}], offset_bits: 24}}
+device:
+  name: root
+  fabric:
+    - {{name: sbus}}
+    - {{name: cbus, control: true}}
+  memory:
+    - {{name: l2, type: scratch, addr: [[0x100000, 0x200000]], bw_bytes: 4096, latency: {l2}, slave: $this.sbus}}
+    - {{name: sync, type: sync, addr: [[0xF00000, 0x1000000]]}}
+  neutrino: {{c_invoke: 0, c_base: 0, c_dep: 0, c_word: 0}}
+  children:
+    - name: gpc0
+      fabric:
+        - {{name: clsbus}}
+        - {{name: clcbus, control: true}}
+        - {{name: clsbus_to_sbus, topology: link, from: $this.clsbus, to: $parent.sbus, latency: 20, inflight_bytes: {pool}, inflight_hold: round_trip}}
+        - {{name: clcbus_to_cbus, topology: link, from: $this.clcbus, to: $parent.cbus, bw_bytes: 128, control: true}}
+      memory:
+        - {{name: sync, type: sync, addr: [[0xF00000, 0x1000000]]}}
+      neutrino: {{c_invoke: 0, c_base: 0, c_dep: 0, c_word: 0}}
+      children:
+{}{}{}{}",
+        sm(0),
+        sm(1),
+        sm(2),
+        sm(3)
+    );
+    build_config(&text, ProfileRegistry::with_builtins()).expect("config")
+}
+
+const GPC_POOL: &str = "root.gpc0.clsbus_to_sbus.inflight";
+
+/// `n` reads of 1 KiB from the L2 into each SM's SMEM by its engine, all
+/// issued at once; the run and the bytes read.
+fn gpc_reads(l2: u64, pool: u64, n: u64) -> (Stats, u64) {
+    let b = gpc(l2, pool);
+    let l2_base = b.memory("root.l2").base;
+    let op = b.sim.profiles().lookup("dma").unwrap();
+    let mut work = Vec::new();
+    for i in 0..4u64 {
+        let (who, pe) = (
+            b.nu(&format!("root.gpc0.sm{i}")),
+            b.pe(&format!("root.gpc0.sm{i}.dma")),
+        );
+        let smem = b.memory(&format!("root.gpc0.sm{i}.smem")).base;
+        let ds: Vec<Descriptor> = (0..n)
+            .map(|j| Descriptor {
+                opcode: op,
+                pe: Some(pe),
+                dst: Range::from_len(smem + j * 1024, 1024),
+                versioned: true,
+                untracked: false,
+                dst_mask: nu_model::FULL_MASK,
+                inferred_version: None,
+                pc: None,
+                call_path: Vec::new(),
+                bytes: Vec::new(),
+                deps: vec![],
+                label: None,
+                args: Args::Dma {
+                    src: Addr(l2_base + (i * n + j) * 1024),
+                    dst: Addr(smem + j * 1024),
+                    bytes: 1024,
+                    rows: None,
+                },
+            })
+            .collect();
+        work.push((who, ds));
+    }
+    let mut sim = b.sim;
+    for (who, ds) in work {
+        sim.spawn(who, move |ctx: NuCtx| async move {
+            let mut hs = Vec::new();
+            for d in ds {
+                let h = ctx.invoke(d).await;
+                hs.push((h.addr, h.version));
+            }
+            for (a, v) in hs {
+                ctx.wait(a, v).await;
+            }
+        });
+    }
+    let s = sim.run();
+    assert_eq!(s.fatal, None);
+    (s, 4 * n * 1024)
+}
+
+/// The hold of one 1 KiB read alone, in cycles.
+fn gpc_hold(l2: u64) -> f64 {
+    let (s, bytes) = gpc_reads(l2, 4096, 1);
+    // Four reads, one per SM, each alone on its SM; the pool of 4 KiB holds
+    // all four at once.
+    pool(&s, GPC_POOL).held_cycles / bytes as f64
+}
+
+#[test]
+fn a_gpc_with_a_round_trip_pool_reads_its_bytes_over_its_round_trip() {
+    // The uncontended hold of an SM's 1 KiB read: the request's trip from
+    // the SM to the L2 (10 + 20), the L2's latency, the gpc link back (20,
+    // no rate), the data's cycle on the SM link (the cycle on the L2 port
+    // overlaps it) and the SM link's 10 to the engine: L2 + 61. The
+    // engine's latency (50) is before the request leaves and is not held.
+    let (h100, h300) = (gpc_hold(100), gpc_hold(300));
+    assert_eq!((h100, h300), (161.0, 361.0));
+    // 64 reads per SM through a pool of 8 KiB: the gpc reads 8 KiB per
+    // hold, within a few percent.
+    let rate = |l2: u64| {
+        let (s, bytes) = gpc_reads(l2, 8192, 64);
+        bytes as f64 / s.end_time as f64
+    };
+    let (r100, r300) = (rate(100), rate(300));
+    for (r, h) in [(r100, h100), (r300, h300)] {
+        let want = 8192.0 / h;
+        assert!((r / want - 1.0).abs() < 0.05, "{r} vs {want}");
+    }
+    // A longer L2 latency gives the lower rate.
+    assert!(r300 < r100 * 0.5, "{r300} vs {r100}");
+}
+
+#[test]
+fn inflight_hold_is_link_or_round_trip_with_inflight_bytes() {
+    let build = |link: &str| build_config(&node_text(link), ProfileRegistry::with_builtins());
+    for ok in [
+        ", inflight_bytes: 512, inflight_hold: round_trip",
+        ", inflight_bytes: 512, inflight_hold: link",
+    ] {
+        if let Err(e) = build(ok) {
+            panic!("{}", e.0);
+        }
+    }
+    let e = build(", inflight_hold: round_trip").err().unwrap().0;
+    assert!(
+        e.contains("root.sm0.smsbus_to_sbus: inflight_hold needs inflight_bytes"),
+        "{e}"
+    );
+    let e = build(", inflight_bytes: 512, inflight_hold: both")
+        .err()
+        .unwrap()
+        .0;
+    assert!(
+        e.contains("inflight_hold \"both\" is not link or round_trip"),
+        "{e}"
+    );
+}
+
+/// A root without memory and one SM whose data link has `link` keys (the
+/// checks of the configuration).
+fn node_text(link: &str) -> String {
+    format!(
+        "global:
+  neutrino_granule: 512
+  address: {{fields: [{{name: sm, bits: 2}}], offset_bits: 24}}
+device:
+  name: root
+  fabric:
+    - {{name: sbus}}
+    - {{name: cbus, control: true}}
+  memory:
+    - {{name: sync, type: sync, addr: [[0xF00000, 0x1000000]]}}
+  neutrino: {{c_invoke: 0}}
+  children:
+    - name: sm0
+      fabric:
+        - {{name: smsbus}}
+        - {{name: smcbus, control: true}}
+        - {{name: smsbus_to_sbus, topology: link, from: $this.smsbus, to: $parent.sbus, latency: 10{link}}}
+        - {{name: smcbus_to_cbus, topology: link, from: $this.smcbus, to: $parent.cbus, control: true}}
+      memory:
+        - {{name: sync, type: sync, addr: [[0xF00000, 0x1000000]]}}
+      neutrino: {{c_invoke: 0}}
+"
+    )
+}

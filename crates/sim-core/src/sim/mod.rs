@@ -314,6 +314,9 @@ struct Running {
     /// The pipeline fill itself: the source block's latency (for the
     /// in-flight pools, r2sim spec Section 5.6, Rule S5.11).
     src_latency: Cycle,
+    /// The read request's trip from the engine to the source block (for a
+    /// round-trip pool).
+    request: Cycle,
 }
 
 struct Pe {
@@ -740,8 +743,15 @@ impl Sim {
     /// Gives fabric link `link` an in-flight pool of `bytes` named `name`
     /// for the data moving from its `a` bus to its `b` bus (`ab`) or back
     /// (r2sim spec Section 5.6, Rule S5.11).
-    pub fn set_link_pool(&mut self, link: usize, ab: bool, name: &str, bytes: u64) {
-        let pool = self.res.add_pool(name, bytes);
+    pub fn set_link_pool(
+        &mut self,
+        link: usize,
+        ab: bool,
+        name: &str,
+        bytes: u64,
+        round_trip: bool,
+    ) {
+        let pool = self.res.add_pool(name, bytes, round_trip);
         self.topo.set_link_pool(link, ab, pool);
     }
 
@@ -2142,7 +2152,7 @@ impl Sim {
         let mut admit = crate::resource::Admit {
             issue: self.now,
             src_latency: if load { block_latency } else { 0 },
-            tail: None,
+            ..Default::default()
         };
         let (path, lead): (Vec<PathHop>, Cycle) = if load {
             let mut p = vec![hop(port, from_block.lead, None)];
@@ -2152,7 +2162,11 @@ impl Sim {
                     .iter()
                     .map(|h| hop(h.lane, h.latency, h.pool)),
             );
+            // The whole path brings the data to the Neutrino.
             admit.tail = from_block.pool_after;
+            admit.request = to_block.latency;
+            admit.read_hops = p.len();
+            admit.arrive = p.last().map_or(0, |h| h.latency);
             (p, to_block.latency + block_latency)
         } else {
             let mut p: Vec<PathHop> = to_block
@@ -2220,12 +2234,15 @@ impl Sim {
         let mut admit = crate::resource::Admit {
             issue: self.now,
             src_latency: if load { latency } else { 0 },
-            tail: None,
+            ..Default::default()
         };
         let (path, lead) = if load {
             let mut p = vec![hop(port, back.lead, None)];
             p.extend(back.hops.iter().map(|h| hop(h.lane, h.latency, h.pool)));
             admit.tail = back.pool_after;
+            admit.request = to.latency;
+            admit.read_hops = p.len();
+            admit.arrive = p.last().map_or(0, |h| h.latency);
             (p, to.latency + latency)
         } else {
             let mut p: Vec<PathHop> = to
@@ -3141,8 +3158,10 @@ impl Sim {
                 last_end: 0,
                 fill: self.now + fill,
                 // The pools take the block's latency; the request's trip
-                // to the block is in their own back-off (rule 7).
+                // to the block is in their own back-off (rule 7), or in
+                // `request` for a round-trip pool.
                 src_latency: fill.saturating_sub(request),
+                request,
             });
             if nchunks == 0 {
                 self.finish_task(pe, nu, t);
@@ -3226,7 +3245,7 @@ impl Sim {
         r.next += 1;
         let chunk = &r.profile.chunks[i];
         let earliest = self.now.max(r.fill) + chunk.latency;
-        let src_latency = r.src_latency;
+        let (src_latency, request) = (r.src_latency, r.request);
         let gid = r.gid;
         // The profile lives in the PE; a moved-out demand avoids a borrow of
         // `self.pes` across the reservation.
@@ -3239,10 +3258,17 @@ impl Sim {
                 // The hops into a buffer kept across chunks.
                 let mut hops = std::mem::take(&mut self.hop_buf);
                 tc.hops_into(&mut hops);
+                // The read half brings the data to the engine (round-trip
+                // pools); its last hop's own latency, without the write
+                // half's lead, reaches the engine.
                 let admit = crate::resource::Admit {
                     issue: self.now,
                     src_latency,
                     tail: None,
+                    request,
+                    read_hops: tc.read.hops.len(),
+                    arrive: tc.read.hops.last().map_or(0, |h| h.latency),
+                    read_after: tc.read.pool_after.is_some(),
                 };
                 let runs = tc.runs.as_ref().map(|r| (r, tc.read.hops.len()));
                 let min = tc.runs.as_ref().map_or(0, |r| r.min_cycles);

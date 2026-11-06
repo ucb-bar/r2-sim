@@ -592,6 +592,8 @@ struct BusSec {
     /// A data link's pool for the data in flight into its node (Section
     /// 5.4, data-path rule 7), in bytes.
     inflight_bytes: Option<Num>,
+    /// The hold of the pool: `link` (default) or `round_trip`.
+    inflight_hold: Option<String>,
     /// Transaction size: transfers through it are cut at its multiples.
     block_bytes: Option<Num>,
     /// The rate of a separate write channel (data buses and links with
@@ -1595,6 +1597,9 @@ impl Builder {
             if b.inflight_bytes.is_some() {
                 return err(format!("{name}: inflight_bytes is a key of a data link"));
             }
+            if b.inflight_hold.is_some() {
+                return err(format!("{name}: inflight_hold is a key of a data link"));
+            }
             let topology = match b.topology.as_deref().unwrap_or("xbar") {
                 "xbar" => BusTopology::Xbar,
                 "bus" => BusTopology::Shared,
@@ -1723,9 +1728,24 @@ impl Builder {
                         ))
                     }
                 };
-                self.built
-                    .sim
-                    .set_link_pool(index, ab, &format!("{lpath}.inflight"), bytes);
+                let round_trip = match b.inflight_hold.as_deref() {
+                    None | Some("link") => false,
+                    Some("round_trip") => true,
+                    Some(h) => {
+                        return err(format!(
+                            "{lpath}: inflight_hold {h:?} is not link or round_trip"
+                        ))
+                    }
+                };
+                self.built.sim.set_link_pool(
+                    index,
+                    ab,
+                    &format!("{lpath}.inflight"),
+                    bytes,
+                    round_trip,
+                );
+            } else if b.inflight_hold.is_some() {
+                return err(format!("{lpath}: inflight_hold needs inflight_bytes"));
             }
             if ab_wr.is_some() {
                 self.built.sim.set_link_wr(index, ab_wr, ba_wr);

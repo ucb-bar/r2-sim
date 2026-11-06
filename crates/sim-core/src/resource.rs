@@ -570,6 +570,9 @@ pub(crate) struct Pool {
     /// Its occupancy resource (name, statistics, queue culprit).
     resource: ResourceId,
     cap: u64,
+    /// The hold covers the requester's round trip (`inflight_hold:
+    /// round_trip`) instead of the link (rule 7).
+    round_trip: bool,
     /// Bytes held from each key until the next one; 0 after the last.
     used: VecDeque<(Cycle, u64)>,
     peak: u64,
@@ -838,12 +841,25 @@ pub struct PoolMark {
 /// What the in-flight pools need of a transfer chunk (r2sim spec
 /// Section 5.6, Rule S5.11): its issue cycle, the latency of its source block,
 /// and a pool whose link the chunk crosses after its last hop (the hold
-/// then ends with the chunk).
+/// then ends with the chunk). For a round-trip pool (`inflight_hold:
+/// round_trip`): the read request's trip from the requester to the source
+/// block, and the hops that bring the data to the requester (the read
+/// half; 0 for a write).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Admit {
     pub issue: Cycle,
     pub src_latency: Cycle,
     pub tail: Option<PoolMark>,
+    /// The read request's trip from the requester to the source block.
+    pub request: Cycle,
+    /// The first hops of the route that bring the data to the requester.
+    pub read_hops: usize,
+    /// The latency from the start of the last of `read_hops` to the
+    /// data's arrival at the requester.
+    pub arrive: Cycle,
+    /// A pool crossed after the last of `read_hops` (its mark is on the
+    /// next hop) belongs to the read half.
+    pub read_after: bool,
 }
 
 /// One demand of a compute chunk while it is co-charged.
@@ -1330,12 +1346,15 @@ impl Resources {
     /// Adds an in-flight pool of `bytes` named `name` (r2sim spec
     /// Section 5.6, Rule S5.11): an occupancy resource for its statistics and as
     /// a queue culprit. Returns its index for [`PoolMark`].
-    pub fn add_pool(&mut self, name: &str, bytes: u64) -> u32 {
+    /// `round_trip`: the hold of a chunk that brings data to its requester
+    /// covers the requester's round trip.
+    pub fn add_pool(&mut self, name: &str, bytes: u64, round_trip: bool) -> u32 {
         assert!(bytes > 0, "a pool of 0 bytes");
         let resource = self.add_occupancy(name, Kind::Slots, bytes);
         self.pools.push(Pool {
             resource,
             cap: bytes,
+            round_trip,
             used: VecDeque::new(),
             peak: 0,
             held: 0,
@@ -1538,10 +1557,13 @@ impl Resources {
     /// The pool test of a booked chunk (rule 7): each pool on the route
     /// must hold the chunk's bytes from its request crossing the link,
     /// max(issue, e - L_src - L_req), to the end of the marked hop's
-    /// window (the chunk's end for the tail). Holds them and returns
-    /// `None` when every pool has room; otherwise holds nothing and
-    /// returns the next e (the latest that any pool asks for) and that
-    /// pool.
+    /// window (the chunk's end for the tail). A round-trip pool whose mark
+    /// is on the read half holds them instead from the request leaving the
+    /// requester, max(issue, e - L_src - request), to the data's arrival at
+    /// the requester (the end of the read half's windows plus `arrive`).
+    /// Holds them and returns `None` when every pool has room; otherwise
+    /// holds nothing and returns the next e (the latest that any pool asks
+    /// for) and that pool.
     fn admit(
         &mut self,
         hops: &[PathHop],
@@ -1551,35 +1573,58 @@ impl Resources {
     ) -> Option<(Cycle, u32)> {
         let end = plan.iter().map(|p| p.start + p.dur).max().expect("hops")
             + hops.last().expect("hops").latency;
+        // The data's arrival at the requester (round-trip pools).
+        let read = admit.read_hops.min(plan.len());
+        let arrival = plan[..read]
+            .iter()
+            .map(|p| p.start + p.dur)
+            .max()
+            .unwrap_or(0)
+            + admit.arrive;
         let mut retry: Option<(Cycle, u32)> = None;
         let mut holds: [(u32, Cycle, Cycle, u64); 4] = [(0, 0, 0, 0); 4];
         let mut n = 0;
         let mut at = 0;
-        let mut test = |pools: &[Pool], m: PoolMark, at: Cycle, h1: Cycle, bytes: u64| {
-            let back = admit.src_latency + at.saturating_sub(m.skip);
-            let h0 = admit.issue.max(e.saturating_sub(back));
-            let pool = &pools[m.pool as usize];
-            // A chunk larger than the pool holds the whole pool.
-            let bytes = bytes.min(pool.cap);
-            if pool.fits(h0, h1, bytes) {
-                assert!(n < holds.len(), "more than four pools on one route");
-                holds[n] = (m.pool, h0, h1, bytes);
-                n += 1;
-            } else {
-                let next = (pool.room_from(h0, h1, bytes) + back).max(e + 1);
-                if retry.is_none_or(|r| next > r.0) {
-                    retry = Some((next, m.pool));
+        let mut test =
+            |pools: &[Pool], m: PoolMark, at: Cycle, h1: Cycle, bytes: u64, on_read: bool| {
+                let pool = &pools[m.pool as usize];
+                let round = pool.round_trip && on_read;
+                let (back, h1) = if round {
+                    (admit.src_latency + admit.request, arrival)
+                } else {
+                    (admit.src_latency + at.saturating_sub(m.skip), h1)
+                };
+                let h0 = admit.issue.max(e.saturating_sub(back));
+                // A chunk larger than the pool holds the whole pool.
+                let bytes = bytes.min(pool.cap);
+                if pool.fits(h0, h1, bytes) {
+                    assert!(n < holds.len(), "more than four pools on one route");
+                    holds[n] = (m.pool, h0, h1, bytes);
+                    n += 1;
+                } else {
+                    let next = (pool.room_from(h0, h1, bytes) + back).max(e + 1);
+                    if retry.is_none_or(|r| next > r.0) {
+                        retry = Some((next, m.pool));
+                    }
                 }
-            }
-        };
-        for (h, p) in hops.iter().zip(plan) {
+            };
+        for (i, (h, p)) in hops.iter().zip(plan).enumerate() {
             if let Some(m) = h.pool {
-                test(&self.pools, m, at, p.start + p.dur, h.amount);
+                let on_read = i < read || (i == read && admit.read_after);
+                test(&self.pools, m, at, p.start + p.dur, h.amount, on_read);
             }
             at += h.latency;
         }
         if let Some(m) = admit.tail {
-            test(&self.pools, m, at, end, hops.last().expect("hops").amount);
+            let on_read = read == hops.len();
+            test(
+                &self.pools,
+                m,
+                at,
+                end,
+                hops.last().expect("hops").amount,
+                on_read,
+            );
         }
         if retry.is_none() {
             for &(p, h0, h1, bytes) in &holds[..n] {
