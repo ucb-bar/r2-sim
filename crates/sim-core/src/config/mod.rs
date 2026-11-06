@@ -230,11 +230,13 @@ pub enum PeParams {
         /// chunk of r runs lasts at least r / `runs_per_cycle` cycles.
         runs_per_cycle: u64,
         /// The pace of the engine's requests in bytes per core cycle: the
-        /// engine requests its chunks in the order it books them, over all
-        /// its transfers, and a chunk's first hop starts no earlier than
-        /// the previous chunk's start plus that chunk's bytes over this
-        /// rate. `None`: no pace (every chunk as early as its source
-        /// allows).
+        /// engine books its transfers in order and sends its chunks'
+        /// requests in that order, each request departing no earlier than
+        /// the previous one's departure plus that chunk's bytes over this
+        /// rate; a chunk's first hop starts no earlier than its request
+        /// reaches the source. A busy hop that starts a chunk later does
+        /// not hold back the next request. `None`: no pace (every chunk
+        /// as early as its source allows).
         request_rate: Option<Ratio>,
     },
     /// A tensor unit.

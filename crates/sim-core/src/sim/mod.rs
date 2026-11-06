@@ -104,6 +104,8 @@ pub(super) struct Reserved {
     pub(super) end: Cycle,
     culprit: Option<ResourceId>,
     queue_culprit: Option<ResourceId>,
+    /// The cycles the in-flight pools moved the earliest start.
+    pool_wait: Cycle,
 }
 
 impl Reserved {
@@ -114,6 +116,7 @@ impl Reserved {
             end: t,
             culprit: None,
             queue_culprit: None,
+            pool_wait: 0,
         }
     }
 }
@@ -328,8 +331,9 @@ struct Pe {
     /// Atlas accumulator memory: held C tiles (dst, bytes), most
     /// recent first.
     acc: Vec<(Range, u64)>,
-    /// A DMA engine with `request_rate`: the earliest start of the first
-    /// hop of the next chunk it books.
+    /// A DMA engine with `request_rate`: the earliest departure of the
+    /// request of the next chunk it books (the previous departure plus
+    /// that chunk's bytes over the rate).
     request_next: Cycle,
     /// A DMA engine with `request_rate`: the transfer that books its
     /// chunks now, and the transfers that wait to book theirs after it, in
@@ -1892,6 +1896,7 @@ impl Sim {
                 end: g.end,
                 culprit: Some(g.culprit),
                 queue_culprit: g.queue_culprit,
+                pool_wait: g.pool_wait,
             },
             None => Reserved::at(earliest),
         };
@@ -3292,8 +3297,8 @@ impl Sim {
     /// with `end_event`, schedules its end; returns its end.
     fn reserve_chunk(&mut self, pe: PeId, nu: NeutrinoId, t: TaskId, end_event: bool) -> Cycle {
         let p = &mut self.pes[pe.0 as usize];
-        // An engine with a request rate requests its chunks in booking
-        // order at that pace.
+        // An engine with a request rate sends its chunks' requests in
+        // booking order at that pace.
         let pace = match p.cfg.params {
             crate::config::PeParams::Dma {
                 request_rate: Some(q),
@@ -3334,7 +3339,13 @@ impl Sim {
                 };
                 let runs = tc.runs.as_ref().map(|r| (r, tc.read.hops.len()));
                 let min = tc.runs.as_ref().map_or(0, |r| r.min_cycles);
-                let earliest = pace.map_or(earliest, |(_, next)| earliest.max(next));
+                // The request departs at the later of its own departure
+                // (the first hop's earliest start less the source latency
+                // and the request's trip) and the engine's pace; the first
+                // hop starts no earlier than the request reaching the source.
+                let back = src_latency + request;
+                let departure = pace.map(|(_, next)| earliest.saturating_sub(back).max(next));
+                let earliest = departure.map_or(earliest, |d| earliest.max(d + back));
                 let mut g = self.reserve_path_at(
                     &hops,
                     tc.beat,
@@ -3345,11 +3356,16 @@ impl Sim {
                     Who::Task(gid),
                 );
                 self.hop_buf = hops;
-                // The next chunk's first hop: this chunk's start plus its
-                // bytes over the request rate.
-                if let Some((q, _)) = pace {
+                // The next chunk's request departs no earlier than this
+                // one's departure plus its bytes over the request rate. A
+                // request that waits for room in an in-flight pool departs
+                // when the room frees (the limit is on requests in
+                // flight); a busy hop that starts the chunk later does not
+                // hold back the next request.
+                if let (Some((q, _)), Some(d)) = (pace, departure) {
                     let spacing = (tc.bytes as u128 * q.den as u128).div_ceil(q.num as u128) as u64;
-                    self.pes[pe.0 as usize].request_next = g.start + spacing;
+                    let left = d.max((earliest + g.pool_wait).saturating_sub(back));
+                    self.pes[pe.0 as usize].request_next = left + spacing;
                 }
                 // The engine starts the chunk's runs at its runs per cycle.
                 if !self.zero_time {

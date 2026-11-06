@@ -153,3 +153,104 @@ fn request_rate_is_a_positive_rate_of_a_dma_engine() {
         );
     }
 }
+
+/// A root with a slow memory (64 B/cycle) and a fast one (1024 B/cycle),
+/// both of latency 100, and an engine; one SM whose engine paces its
+/// requests at 64 B/cycle (chunks of 1 KiB) over a link of 1024 B/cycle
+/// and latency 10.
+fn two_sources() -> Built {
+    let text = "global:
+  neutrino_granule: 512
+  address: {fields: [{name: sm, bits: 2}], offset_bits: 24}
+device:
+  name: root
+  fabric:
+    - {name: sbus}
+    - {name: cbus, control: true}
+  memory:
+    - {name: slow, type: dram, addr: [[0x100000, 0x200000]], bw_bytes: 64, latency: 100, slave: $this.sbus}
+    - {name: fast, type: dram, addr: [[0x200000, 0x300000]], bw_bytes: 1024, latency: 100, slave: $this.sbus}
+    - {name: sync, type: sync, addr: [[0xF00000, 0x1000000]]}
+  compute:
+    - {name: dma, type: dma, inflight: 1, beat_bytes: 1024, master: [$this.sbus]}
+  neutrino: {c_invoke: 0, c_base: 0, c_dep: 0, c_word: 0}
+  children:
+    - name: sm0
+      fabric:
+        - {name: smsbus}
+        - {name: smcbus, control: true}
+        - {name: smsbus_to_sbus, topology: link, from: $this.smsbus, to: $parent.sbus, bw_bytes: 1024, latency: 10}
+        - {name: smcbus_to_cbus, topology: link, from: $this.smcbus, to: $parent.cbus, bw_bytes: 128, control: true}
+      memory:
+        - {name: smem, type: scratch, addr: [[0x0, 0x40000]], bw_bytes: 1024, slave: [$this.smsbus]}
+        - {name: sync, type: sync, addr: [[0xF00000, 0x1000000]]}
+      compute:
+        - {name: dma, type: dma, inflight: 8, beat_bytes: 1024, burst_bytes: 1024, request_rate: 64, master: [$this.smsbus]}
+      neutrino: {c_invoke: 0, c_base: 0, c_dep: 0, c_word: 0}
+";
+    build_config(text, ProfileRegistry::with_builtins()).expect("config")
+}
+
+/// A versioned DMA of `bytes` from `src` to `dst` on `pe`.
+fn dma(b: &Built, pe: &str, src: u64, dst: u64, bytes: u64) -> Descriptor {
+    Descriptor {
+        opcode: b.sim.profiles().lookup("dma").unwrap(),
+        pe: Some(b.pe(pe)),
+        dst: Range::from_len(dst, bytes),
+        versioned: true,
+        untracked: false,
+        dst_mask: nu_model::FULL_MASK,
+        inferred_version: None,
+        pc: None,
+        call_path: Vec::new(),
+        bytes: Vec::new(),
+        deps: vec![],
+        label: None,
+        args: Args::Dma {
+            src: Addr(src),
+            dst: Addr(dst),
+            bytes,
+            rows: None,
+        },
+    }
+}
+
+#[test]
+fn a_request_to_a_busy_source_does_not_hold_back_the_next_request() {
+    // The root's engine copies 64 KiB out of the slow memory from cycle
+    // 100 (its latency): its port is busy until 1124. At cycle 5 sm0's
+    // paced engine reads 1 KiB from the slow memory (A), then 1 KiB from
+    // the fast one (B). A's request departs at 5 and reaches the slow
+    // memory at 115 (link 10, latency 100); its first hop waits for the
+    // port, until 1124. B's request departs 16 cycles after A's (1 KiB at
+    // 64 B/cycle), at 21, and B's first hop starts at 131 on the free fast
+    // memory: the busy source does not hold it back.
+    let b = two_sources();
+    let (slow, fast, smem) = (
+        b.memory("root.slow").base,
+        b.memory("root.fast").base,
+        b.memory("root.sm0.smem").base,
+    );
+    let big = dma(&b, "root.dma", slow, fast + 0x10000, 64 * KIB);
+    let a = dma(&b, "root.sm0.dma", slow + 0x20000, smem, KIB);
+    let bb = dma(&b, "root.sm0.dma", fast, smem + KIB, KIB);
+    let (root, sm0) = (b.nu("root"), b.nu("root.sm0"));
+    let mut sim = b.sim;
+    sim.set_timeline(true);
+    sim.spawn(root, move |ctx: NuCtx| async move {
+        let h = ctx.invoke(big).await;
+        ctx.wait(h.addr, h.version).await;
+    });
+    sim.spawn(sm0, move |ctx: NuCtx| async move {
+        ctx.cycles(5).await;
+        let ha = ctx.invoke(a).await;
+        let hb = ctx.invoke(bb).await;
+        ctx.wait(ha.addr, ha.version).await;
+        ctx.wait(hb.addr, hb.version).await;
+    });
+    let s = sim.run();
+    assert_eq!(s.fatal, None);
+    let start = |i: usize| s.tasks[i].chunks[0].start;
+    assert_eq!(start(0), 100, "the copy on the slow memory");
+    assert_eq!((start(1), start(2)), (1124, 131));
+}

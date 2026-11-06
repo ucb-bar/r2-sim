@@ -159,6 +159,9 @@ pub struct Grant {
     /// The resource whose own earliest start was latest, when the chunk
     /// started after its requested earliest cycle.
     pub queue_culprit: Option<ResourceId>,
+    /// The cycles the in-flight pools moved the chunk's earliest start
+    /// (rule 7: it waited for room).
+    pub pool_wait: Cycle,
 }
 
 /// A flow resource: a rate, a clock ratio, a capacity in slots and a
@@ -1157,6 +1160,7 @@ impl Resources {
             end,
             culprit,
             queue_culprit,
+            pool_wait: 0,
         })
     }
 
@@ -1551,6 +1555,7 @@ impl Resources {
             end,
             culprit,
             queue_culprit,
+            pool_wait,
         })
     }
 
