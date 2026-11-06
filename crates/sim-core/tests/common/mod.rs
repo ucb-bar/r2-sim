@@ -133,6 +133,7 @@ pub fn node(k: Knobs) -> Node {
                 beat: 1024,
                 clock: sim_core::Ratio::ONE,
                 runs_per_cycle: 1,
+                request_rate: None,
             },
         },
     );

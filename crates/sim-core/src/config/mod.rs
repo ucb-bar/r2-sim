@@ -229,6 +229,13 @@ pub enum PeParams {
         /// Runs (rows or pieces of rows of a 2D copy) started per cycle: a
         /// chunk of r runs lasts at least r / `runs_per_cycle` cycles.
         runs_per_cycle: u64,
+        /// The pace of the engine's requests in bytes per core cycle: the
+        /// engine requests its chunks in the order it books them, over all
+        /// its transfers, and a chunk's first hop starts no earlier than
+        /// the previous chunk's start plus that chunk's bytes over this
+        /// rate. `None`: no pace (every chunk as early as its source
+        /// allows).
+        request_rate: Option<Ratio>,
     },
     /// A tensor unit.
     Atlas {

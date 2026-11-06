@@ -81,8 +81,10 @@
 //!   set, a warning in [`Built::warnings`] when `(outstanding - 1) x
 //!   burst_bytes` does not cover latency x rate of the engine's paths),
 //!   `runs_per_cycle` (dma: the runs of a 2D copy, rows or pieces of rows,
-//!   that the engine starts per cycle; default 1), `tile` (tensor: the
-//!   output tile [rows, columns], default [128, 128]).
+//!   that the engine starts per cycle; default 1), `request_rate` (dma:
+//!   the pace of the engine's requests in bytes per core cycle; default
+//!   none), `tile` (tensor: the output tile [rows, columns], default
+//!   [128, 128]).
 //! * memories (scratch and dram): `wr_bytes` (a separate write port
 //!   `<mem>.wport` charged by write demands; without it `<mem>.port`
 //!   serves both directions); `banks: N` (Radiance 2 spec Section 3.1): N
@@ -787,6 +789,9 @@ struct CompSec {
     /// DMA: the runs (rows or pieces of rows of a 2D copy) the engine
     /// starts per cycle (default 1).
     runs_per_cycle: Option<u64>,
+    /// DMA: the pace of the engine's requests in bytes per core cycle
+    /// (default: no pace).
+    request_rate: Option<Num>,
     /// Data width as a master (default 64): a DMA engine moves at most
     /// one beat per cycle, an Atlas or a Muon reads its local memory in
     /// beats of this size (or of the port's, if smaller).
@@ -2098,6 +2103,9 @@ impl Builder {
             if c.runs_per_cycle.is_some() && c.kind != "dma" {
                 return err(format!("{name}: runs_per_cycle is a dma key"));
             }
+            if c.request_rate.is_some() && c.kind != "dma" {
+                return err(format!("{name}: request_rate is a dma key"));
+            }
             let params = match c.kind.as_str() {
                 "tensor" => {
                     let mut rates = Vec::new();
@@ -2199,6 +2207,17 @@ impl Builder {
                         0 => return err(format!("{name}: runs_per_cycle 0")),
                         n => n,
                     },
+                    request_rate: c
+                        .request_rate
+                        .as_ref()
+                        .map(|r| {
+                            r.rate().map_err(|_| {
+                                ConfigError(format!(
+                                    "{name}: request_rate must be a positive rate in bytes per cycle"
+                                ))
+                            })
+                        })
+                        .transpose()?,
                 },
                 k => return err(format!("{name}: unknown compute type {k:?}")),
             };

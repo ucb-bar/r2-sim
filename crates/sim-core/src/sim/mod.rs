@@ -328,6 +328,29 @@ struct Pe {
     /// Atlas accumulator memory: held C tiles (dst, bytes), most
     /// recent first.
     acc: Vec<(Range, u64)>,
+    /// A DMA engine with `request_rate`: the earliest start of the first
+    /// hop of the next chunk it books.
+    request_next: Cycle,
+    /// A DMA engine with `request_rate`: the transfer that books its
+    /// chunks now, and the transfers that wait to book theirs after it, in
+    /// order (one queue of requests per engine).
+    booking: Option<(NeutrinoId, TaskId)>,
+    book_queue: VecDeque<(NeutrinoId, TaskId)>,
+}
+
+impl Pe {
+    /// A DMA engine with a request rate (outside zero-time mode): it books
+    /// its transfers' chunks one transfer after the other, at that pace.
+    fn paced(&self, zero_time: bool) -> bool {
+        !zero_time
+            && matches!(
+                self.cfg.params,
+                crate::config::PeParams::Dma {
+                    request_rate: Some(_),
+                    ..
+                }
+            )
+    }
 }
 
 /// Capacity of the op queue to the functional worker.
@@ -1111,6 +1134,9 @@ impl Sim {
             ready: VecDeque::new(),
             running: Vec::new(),
             acc: Vec::new(),
+            request_next: 0,
+            booking: None,
+            book_queue: VecDeque::new(),
         });
         PeId(self.pes.len() as u32 - 1)
     }
@@ -3168,6 +3194,16 @@ impl Sim {
                 continue;
             }
             if stream {
+                // A paced engine books one transfer at a time: a transfer
+                // waits while an earlier one books its chunks.
+                let p = &mut self.pes[pe.0 as usize];
+                if p.paced(self.zero_time) {
+                    if p.booking.is_some() {
+                        p.book_queue.push_back((nu, t));
+                        continue;
+                    }
+                    p.booking = Some((nu, t));
+                }
                 self.issue_chunk(pe, nu, t);
                 continue;
             }
@@ -3210,9 +3246,26 @@ impl Sim {
         if r.next < r.profile.chunks.len() {
             self.queue
                 .push(self.now + issue, Event::ChunkIssue { pe, nu, task: t });
-        } else if !capped {
+            return;
+        }
+        if !capped {
             let end = r.last_end;
             self.queue.push(end, Event::ChunkEnd { pe, nu, task: t });
+        }
+        // The transfer has booked its last chunk: the next transfer of a
+        // paced engine books its chunks now, its requests after this one's.
+        if p.booking == Some((nu, t)) {
+            p.booking = p.book_queue.pop_front();
+            if let Some((n2, t2)) = p.booking {
+                self.queue.push(
+                    self.now,
+                    Event::ChunkIssue {
+                        pe,
+                        nu: n2,
+                        task: t2,
+                    },
+                );
+            }
         }
     }
 
@@ -3239,6 +3292,15 @@ impl Sim {
     /// with `end_event`, schedules its end; returns its end.
     fn reserve_chunk(&mut self, pe: PeId, nu: NeutrinoId, t: TaskId, end_event: bool) -> Cycle {
         let p = &mut self.pes[pe.0 as usize];
+        // An engine with a request rate requests its chunks in booking
+        // order at that pace.
+        let pace = match p.cfg.params {
+            crate::config::PeParams::Dma {
+                request_rate: Some(q),
+                ..
+            } if !self.zero_time => Some((q, p.request_next)),
+            _ => None,
+        };
         let ri = running_pos(p, nu, t);
         let r = &mut p.running[ri];
         let i = r.next;
@@ -3272,6 +3334,7 @@ impl Sim {
                 };
                 let runs = tc.runs.as_ref().map(|r| (r, tc.read.hops.len()));
                 let min = tc.runs.as_ref().map_or(0, |r| r.min_cycles);
+                let earliest = pace.map_or(earliest, |(_, next)| earliest.max(next));
                 let mut g = self.reserve_path_at(
                     &hops,
                     tc.beat,
@@ -3282,6 +3345,12 @@ impl Sim {
                     Who::Task(gid),
                 );
                 self.hop_buf = hops;
+                // The next chunk's first hop: this chunk's start plus its
+                // bytes over the request rate.
+                if let Some((q, _)) = pace {
+                    let spacing = (tc.bytes as u128 * q.den as u128).div_ceil(q.num as u128) as u64;
+                    self.pes[pe.0 as usize].request_next = g.start + spacing;
+                }
                 // The engine starts the chunk's runs at its runs per cycle.
                 if !self.zero_time {
                     g.end = g.end.max(g.start + min);
