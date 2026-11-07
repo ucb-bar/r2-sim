@@ -1,0 +1,56 @@
+# One GPC of the GB200-like configuration (gb200.yaml): 19 SMs
+# (gb200-sm.yaml) behind the GPC's crossbar, no memory of its own (the L2
+# and the HBM are the device's). A die has 74 SMs in GPCs of 19, 19, 18
+# and 18 (placeholder: B200 enables 74 of 80 SMs per die, and the split
+# over its four GPCs varies per chip, [DIE]; gb200-gpc19.yaml and
+# gb200-gpc18.yaml differ only in their SMs).
+#
+# * clsbus: the GPC crossbar, unlimited (placeholder: as on rtx6000, no
+#   limit inside a GPC is assumed; a port of 512 B/cycle, gpc.yaml's,
+#   would hold one GPC to 512 where the die's 21 TB/s needs about 2,800).
+# * Link to the die's crossbar: no rate; the GPC's reads are limited by
+#   the data in flight, an in-flight pool held over the round trip
+#   (rule 7, `inflight_hold: round_trip`), as on rtx6000. Size 1 MiB
+#   (placeholder: about what the die's four GPCs need to draw the
+#   partition's 21 TB/s, 11,264 B/cycle, at the near round trip of about
+#   364 cycles: 2,816 B/cycle x 364 = 1.0 MB per GPC). On the model, die
+#   0's 74 SMs then read 10,353 B/cycle (19.3 TB/s) from their own die's
+#   L2; a larger pool saturates at about 10,600 (the slices). A GB200
+#   measurement of one GPC's read rate replaces it. Latency 40
+#   (placeholder, with the slice latency in gb200.yaml set so that a near
+#   L2 hit costs about 364).
+#   The links go to die 0's buses; gb200.yaml's `set` moves gpc4 to gpc7
+#   to die 1.
+# * Control: crossbar and link at 8 B/cycle per port and direction (as
+#   gpc.yaml), the link's latency as the data link's.
+# * Neutrino: the table sizes of gpc.yaml.
+
+fabric:
+  - {name: clsbus, topology: xbar}
+  - {name: clcbus, topology: xbar, bw_bytes: 8, beat_bytes: 8, control: true}
+  - {name: clsbus_to_sbus, topology: link, from: $this.clsbus, to: $parent.d0_sbus, latency: 40,
+     inflight_bytes: 1048576, inflight_hold: round_trip}
+  - {name: clcbus_to_cbus, topology: link, from: $this.clcbus, to: $parent.d0_cbus, bw_bytes: 8, beat_bytes: 8, latency: 40, control: true}
+memory:
+  - {name: sync, type: sync, addr: [[0x1F0000000, 0x1F1000000]]}
+neutrino: {scoreboard: 128, pending: 256, execution: 256, versions: 1024, inbound_refs: 128, inbound_invokes: 64, outbound_deps: 128, outbound_invokes: 32}
+children:
+  - {name: sm0, config: gb200-sm.yaml}
+  - {name: sm1, config: gb200-sm.yaml}
+  - {name: sm2, config: gb200-sm.yaml}
+  - {name: sm3, config: gb200-sm.yaml}
+  - {name: sm4, config: gb200-sm.yaml}
+  - {name: sm5, config: gb200-sm.yaml}
+  - {name: sm6, config: gb200-sm.yaml}
+  - {name: sm7, config: gb200-sm.yaml}
+  - {name: sm8, config: gb200-sm.yaml}
+  - {name: sm9, config: gb200-sm.yaml}
+  - {name: sm10, config: gb200-sm.yaml}
+  - {name: sm11, config: gb200-sm.yaml}
+  - {name: sm12, config: gb200-sm.yaml}
+  - {name: sm13, config: gb200-sm.yaml}
+  - {name: sm14, config: gb200-sm.yaml}
+  - {name: sm15, config: gb200-sm.yaml}
+  - {name: sm16, config: gb200-sm.yaml}
+  - {name: sm17, config: gb200-sm.yaml}
+  - {name: sm18, config: gb200-sm.yaml}

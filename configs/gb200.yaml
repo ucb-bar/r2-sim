@@ -1,0 +1,181 @@
+# A GB200-like Radiance 2 device: the two dies of one B200 GPU (2026-11-07).
+# A mix of native Radiance 2 and the card's cache architecture: each SM is
+# a native Radiance 2 SM (Atlas, Muon, tensor memory, the Radiance DMA
+# engine; gb200-sm.yaml), and the memory side is rtx6000.yaml's (hashed L2
+# slices behind a crossbar, the L2 caching the DRAM), once per die. Control
+# is native Radiance 2 (a Neutrino per node, as 2p), not the card's
+# dispatch. One cycle is an SM cycle.
+#
+# Each value is marked public (a published B200 number), derived
+# (computed from public numbers) or placeholder (a choice until
+# measurements on a GB200 give it). Sources: [NV-BRIEF] NVIDIA's Blackwell
+# architecture brief, [NV-TUNE] NVIDIA's Blackwell tuning guide,
+# [NV-GB200] NVIDIA's GB200 NVL72 page, [DIE] a B200 die and NUMA
+# microbenchmark paper, [CNC] Chips and Cheese's B200 article, [FA4] the
+# FlashAttention-4 paper.
+#
+# * Clock 1.86 GHz (derived: [FA4]'s 2.25 PFLOPS dense BF16 over 148 SMs x
+#   8,192 FLOP/clk; NVIDIA publishes no clock).
+# * Dies: 2, joined by NV-HBI (public, [NV-BRIEF]). 74 SMs per die in four
+#   GPCs of 19, 19, 18 and 18 (public: 74 per die and 4 GPCs per die,
+#   [DIE]; the split per GPC varies per chip, placeholder), 148 SMs.
+# * The tree is flat: the root and 8 GPCs. A die is not a node: a die's
+#   GPCs, L2 and HBM sit on its own buses (d0_*, d1_*), and the die-to-die
+#   links join them. The root owns both L2s and both HBMs, so one address
+#   hash covers both dies.
+# * L2: 63 MiB per die (derived: 126 MB, [NV-TUNE], over 2 dies) in 128
+#   slices of 504 KiB (placeholder: the slice count is not public; 128 is
+#   the power of two nearest to 176, which [CNC]'s 21 TB/s per partition
+#   gives at 64 B per slice-cycle). The L2 runs at the SM clock (clock 1,
+#   placeholder) and a slice reads 88 B per cycle (derived: 21e12 / 128 /
+#   1.86e9) and writes 44 (placeholder, half as on rtx6000). Each die's L2
+#   caches its own die's HBM (slice c fronts channel c of the die).
+# * HBM3e: 93 GiB per die (derived: 186 GB per GPU, [NV-GB200]) in 128
+#   channels of 744 MiB (derived: 4 stacks x 32 pseudo-channels, [DIE]
+#   gives 4 stacks per die) at 16.8 B/cycle (derived: 4 TB/s per die at
+#   1.86 GHz over 128 channels).
+# * Latencies (public, [DIE], cycles at an unstated clock; not checked on
+#   GB200): a load that hits the own die's L2 about 364, the other die's
+#   about 725; from the own die's HBM about 552, the other's about 920. The
+#   slice latency, the HBM latency and the NV-HBI latency are set so that
+#   the model's single loads give these (the GPC and SM link latencies are
+#   placeholders).
+# * NV-HBI: 10 TB/s (public, [NV-BRIEF]), taken per direction: 5,376
+#   B/cycle each way (placeholder; [CNC] measures 16.8 TB/s across
+#   partitions, above 10 TB/s in sum, but that may include replication;
+#   a GB200 measurement of the die-set bandwidth checks it: die-0 SMs reading a
+#   buffer spread over both dies send half of their traffic across).
+#   Latency 180 per way (derived: 725 - 364 = 361 and 920 - 552 = 368
+#   cycles of far penalty per round trip).
+# * Die of an address (placeholder): one index bit of the hash, the parity
+#   of address bits 21 and 15 (die = a21 ^ a15). The function is not
+#   public; a GB200 L2 latency map (per SM x line at 128 B,
+#   4 KiB and 1 MiB steps) replaces it. It is the last index mask of the
+#   two hash links below, in one place each (they must stay equal).
+# * Control (modeling choice: NVIDIA does not publish where the front end
+#   sits): the control crossbar is split per die like the data side; the
+#   root Neutrino sits on die 0's control crossbar, and die 1's GPCs reach
+#   it through a control link with NV-HBI's one-way latency.
+#
+# Known gap: B200 copies a line into the local L2 partition at its first
+# load from the other die ([DIE] Section 6.2.2, replication). The model
+# keeps a line in one slice, the one the hash gives, so every far re-read
+# crosses NV-HBI: data that the card would replicate costs link bandwidth
+# and the far latency in the model. Added only if GB200 measurements or the
+# kernels show that it matters.
+#
+# Own spaces: offset_bits 39 (512 GiB per node); fields gpc:4, sm:5.
+#   root          L2 linear at 128 MiB (126 MiB), physical at 4 GiB (die 0's
+#                 63 MiB, then die 1's); sync at 0x1F0000000; HBM linear at
+#                 32 GiB (186 GiB), physical at 256 GiB (die 0's 93 GiB,
+#                 then die 1's)
+#   gpc g         (g + 1) << 44: its sync space
+#   gpc g, SM s   ((g + 1) << 44) | ((s + 1) << 39): its SMEM, tmem and sync
+
+global:
+  neutrino_granule: 512
+  clock_ghz: 1.86
+  msg_bytes: 64
+  flow: readyvalid
+  hop_queue: 1
+  address:
+    fields: [{name: gpc, bits: 4}, {name: sm, bits: 5}]
+    offset_bits: 39
+
+device:
+  name: root
+  fabric:
+    # Per die: the crossbar (the GPC links, the hash links, the die-to-die
+    # link and, on die 0, the root Neutrino as ports; unlimited,
+    # placeholder), the control crossbar (8 B/cycle per port, as 2p), and
+    # the physical buses of the slices and the channels (unlimited).
+    - {name: d0_sbus, topology: xbar}
+    - {name: d0_cbus, topology: xbar, bw_bytes: 8, beat_bytes: 8, control: true}
+    - {name: d0_l2bus, topology: xbar}
+    - {name: d0_mbus, topology: xbar}
+    - {name: d1_sbus, topology: xbar}
+    - {name: d1_cbus, topology: xbar, bw_bytes: 8, beat_bytes: 8, control: true}
+    - {name: d1_l2bus, topology: xbar}
+    - {name: d1_mbus, topology: xbar}
+    # NV-HBI: 5,376 B/cycle per direction in 32 B beats, latency 180 per
+    # way (placeholders, see the header). A far access crosses it: it is
+    # the only path between the dies.
+    - {name: d0_sbus_to_d1_sbus, topology: link, from: $this.d0_sbus, to: $this.d1_sbus, bw_bytes: 5376, beat_bytes: 32, latency: 180}
+    - {name: d0_cbus_to_d1_cbus, topology: link, from: $this.d0_cbus, to: $this.d1_cbus, bw_bytes: 8, beat_bytes: 8, latency: 180, control: true}
+    # The L2 address hash (Radiance 2 spec Section 3.3): linear [128 MiB,
+    # 254 MiB) to the 256 slices of both dies at 4 GiB. Slice index bit j
+    # (j < 7) is the parity of a(8 + j), a(16 + j) and a(23 + j) (placeholder:
+    # the slice hash is not public; the higher bits fold in so that data at
+    # the same offset of two pages go to different slices, as on rtx6000);
+    # bit 7, the die, is a21 ^ a15 (placeholder, see the header). The offset
+    # in the slice is the linear address without bits 8 to 15. The die
+    # bit's slices 128 to 255 are die 1's L2. Zero latency: the hash is part
+    # of the crossbar's address decode. The link sits on die 0; the rewrite
+    # does not depend on where (a transfer takes the route to the slice's
+    # bus), and die 1 reaches its own slices over d1_sbus_to_d1_l2bus.
+    - {name: d0_sbus_to_d0_l2bus, topology: link, from: $this.d0_sbus, to: $this.d0_l2bus, latency: 0,
+       hash: {range: [0x8000000, 0xFE00000], to_range: [0x100000000, 0x107E00000],
+              index: [0x810100, 0x1020200, 0x2040400, 0x4080800, 0x8101000, 0x10202000, 0x20404000, 0x208000],
+              drop: [8, 9, 10, 11, 12, 13, 14, 15]}}
+    - {name: d1_sbus_to_d1_l2bus, topology: link, from: $this.d1_sbus, to: $this.d1_l2bus, latency: 0}
+    # The HBM channel interleave: linear [32 GiB, 218 GiB) to the 256
+    # channels of both dies at 256 GiB, with the L2's index masks, so a
+    # line's channel and its slice have the same index (and the same die).
+    - {name: d0_sbus_to_d0_mbus, topology: link, from: $this.d0_sbus, to: $this.d0_mbus, latency: 0,
+       hash: {range: [0x800000000, 0x3680000000], to_range: [0x4000000000, 0x6E80000000],
+              index: [0x810100, 0x1020200, 0x2040400, 0x4080800, 0x8101000, 0x10202000, 0x20404000, 0x208000],
+              drop: [8, 9, 10, 11, 12, 13, 14, 15]}}
+    - {name: d1_sbus_to_d1_mbus, topology: link, from: $this.d1_sbus, to: $this.d1_mbus, latency: 0}
+  memory:
+    # L2 of die 0 (`l2`) and die 1 (`l2_1`): 128 slices of 504 KiB each, 88
+    # B/cycle read and 44 write in 32 B beats, on the SM clock. Latency 248:
+    # set so that one 128 B read by an SM's engine from its own die's L2
+    # costs 364 cycles from issue to completion (the rest is the engine,
+    # the SM and GPC links both ways and the completion). Each caches its
+    # die's HBM in 256 B lines.
+    - {name: l2, type: scratch, addr: [[0x100000000, 0x103F00000]], banks: 128,
+       bw_bytes: 88, wr_bytes: 44, beat_bytes: 32, latency: 248, slave: $this.d0_l2bus,
+       cache: {of: $this.hbm, line_bytes: 256}}
+    - {name: l2_1, type: scratch, addr: [[0x103F00000, 0x107E00000]], banks: 128,
+       bw_bytes: 88, wr_bytes: 44, beat_bytes: 32, latency: 248, slave: $this.d1_l2bus,
+       cache: {of: $this.hbm_1, line_bytes: 256}}
+    # HBM3e of die 0 (`hbm`) and die 1 (`hbm_1`): 128 channels of 744 MiB
+    # at 16.8 B/cycle in 32 B beats; read and write share a channel. Latency
+    # 430: a miss costs the channel's latency where a hit costs the slice's;
+    # set so that one 128 B read from the own die's HBM (an L2 miss) costs
+    # 552 cycles, as the L2 read above.
+    - {name: hbm, type: dram, addr: [[0x4000000000, 0x5740000000]], banks: 128,
+       bw_bytes: 84/5, beat_bytes: 32, latency: 430, slave: $this.d0_mbus}
+    - {name: hbm_1, type: dram, addr: [[0x5740000000, 0x6E80000000]], banks: 128,
+       bw_bytes: 84/5, beat_bytes: 32, latency: 430, slave: $this.d1_mbus}
+    - {name: sync, type: sync, addr: [[0x1F0000000, 0x1F1000000]]}
+  compute:
+    # A copy engine per die (writes into the L2 and the HBM are pulls by
+    # the owner, the root): 64 transfers in flight, 512 B beats, latency
+    # 40 (placeholders, as rtx6000.yaml's device engine).
+    - {name: dma, type: dma, latency: 40, inflight: 64, beat_bytes: 512, master: [$this.d0_sbus]}
+    - {name: dma_1, type: dma, latency: 40, inflight: 64, beat_bytes: 512, master: [$this.d1_sbus]}
+  # The table sizes of 2p's root, with 4,096 version entries: the root owns
+  # every L2 and HBM range (a range-release pi0.5 prefix on 2p needed 4,096
+  # per owner).
+  neutrino: {scoreboard: 128, pending: 256, execution: 256, versions: 4096, inbound_refs: 128, inbound_invokes: 64, outbound_deps: 128, outbound_invokes: 32,
+             master: [$this.d0_cbus, $this.d0_sbus]}
+  children:
+    - {name: gpc0, config: gb200-gpc19.yaml}
+    - {name: gpc1, config: gb200-gpc19.yaml}
+    - {name: gpc2, config: gb200-gpc18.yaml}
+    - {name: gpc3, config: gb200-gpc18.yaml}
+    - {name: gpc4, config: gb200-gpc19.yaml}
+    - {name: gpc5, config: gb200-gpc19.yaml}
+    - {name: gpc6, config: gb200-gpc18.yaml}
+    - {name: gpc7, config: gb200-gpc18.yaml}
+# gpc4 to gpc7 are die 1's: their links go to die 1's crossbars.
+set:
+  - root.gpc4.clsbus_to_sbus.to=$parent.d1_sbus
+  - root.gpc5.clsbus_to_sbus.to=$parent.d1_sbus
+  - root.gpc6.clsbus_to_sbus.to=$parent.d1_sbus
+  - root.gpc7.clsbus_to_sbus.to=$parent.d1_sbus
+  - root.gpc4.clcbus_to_cbus.to=$parent.d1_cbus
+  - root.gpc5.clcbus_to_cbus.to=$parent.d1_cbus
+  - root.gpc6.clcbus_to_cbus.to=$parent.d1_cbus
+  - root.gpc7.clcbus_to_cbus.to=$parent.d1_cbus

@@ -1,0 +1,55 @@
+# One SM of the GB200-like configuration (gb200.yaml): a native Radiance 2
+# SM (sm.yaml) with B200's per-SM rates and capacities. Each value is
+# marked public (a published B200 number), derived (computed from public
+# numbers) or placeholder (a choice until measurements on a GB200 give
+# it); the sources are in gb200.yaml's header.
+#
+# * Atlas: one tensor unit at bf16 4,096, fp8 8,192, mxfp4 16,384
+#   MAC/cycle (derived: B200's dense 8,192, 16,384 and 32,768 FLOP/clk per
+#   SM). Output tile [128, 256] (public: tcgen05.mma M = 128, N up to
+#   256). acc_buffer 262,144 B: the 256 KiB tensor memory as the
+#   accumulator (public: 128 lanes x 512 columns x 32 bit).
+# * tmem: 256 KiB in four banks of 64 KiB, each 128 B/cycle read and write
+#   (as sm.yaml; the banks and rates are placeholders). The Atlas reads A
+#   and B from it, as in sm.yaml (Radiance's data path, not tcgen05's).
+# * SMEM: 228 KiB (public: the largest shared-memory carveout) in two banks
+#   of 114 KiB, each with a read port and a write port of 128 B/cycle
+#   (placeholder: B200 reads 128 B/clk per SM, [FA4]; the two banks are
+#   the Radiance layout that the builders use, activations in bank 0 and
+#   weights in bank 1). Latency 10 (as sm.yaml).
+# * Beats: the SMEM, the tmem and the link to the gpc move 32 B beats (one
+#   L2 sector, as on rtx6000; placeholder). With sm.yaml's default of 64,
+#   the L2's 32 B beats would fill half of each slot, and a port would
+#   carry half its rate.
+# * Muon: 128 lane-ops per cycle (public: B200's 128 FP32 lanes per SM),
+#   overhead 50 (as sm.yaml). B200's MUFU (16 per clk) is not a separate
+#   unit.
+# * DMA: the Radiance engine of sm.yaml (latency 10, 4 transfers in
+#   flight, 256 B beats) with request_rate 256 (derived: the SM link's
+#   rate). It sends its requests at the SM link's pace, so its data does
+#   not queue at the link (rtx6000-sm.yaml, the card's copy engine).
+# * Link to the gpc: 256 B/cycle per direction with a write channel, latency
+#   10 (placeholder: B200's per-SM L2 bandwidth is not public; the
+#   partition's 21 TB/s over 74 SMs needs at least 152 B/cycle at 1.86
+#   GHz, and sm.yaml's 128 would hold a die to 9,472). 256 is the two
+#   SMEM banks' write ports together. Control as sm.yaml.
+# * Neutrino: the table sizes of sm.yaml.
+
+fabric:
+  - {name: smsbus, topology: xbar}
+  - {name: smcbus, topology: xbar, bw_bytes: 8, beat_bytes: 8, control: true}
+  - {name: lbus, topology: xbar}
+  - {name: smsbus_to_clsbus, topology: link, from: $this.smsbus, to: $parent.clsbus, bw_bytes: 256, wr_bytes: 256, beat_bytes: 32, latency: 10}
+  - {name: smcbus_to_clcbus, topology: link, from: $this.smcbus, to: $parent.clcbus, bw_bytes: 8, beat_bytes: 8, latency: 10, control: true}
+memory:
+  - {name: smem, type: scratch, addr: [[0x0, 0x39000]], banks: 2, bw_bytes: 128, wr_bytes: 128, beat_bytes: 32, latency: 10,
+     slave: [$this.lbus, $this.smsbus]}
+  - {name: sync, type: sync, addr: [[0x1F0000000, 0x1F1000000]]}
+  - {name: tmem, type: tmem, addr: [[0x1000000, 0x1040000]], banks: 4, bw_bytes: 128, wr_bytes: 128, beat_bytes: 32, latency: 5, slave: [$this.lbus]}
+compute:
+  - {name: atlas, type: tensor, rate: {bf16: 4096, fp8: 8192, mxfp4: 16384}, tile: [128, 256],
+     quantize: tile, operand_reuse: none, acc_buffer: 262144, master: [$this.lbus]}
+  - {name: muon, type: vector, rate: {lane_op: 128}, overhead: 50, master: [$this.lbus, $this.smsbus]}
+  - {name: dma, type: dma, latency: 10, inflight: 4, beat_bytes: 256, request_rate: 256, master: [$this.lbus, $this.smsbus]}
+neutrino: {scoreboard: 128, pending: 256, execution: 256, versions: 256, inbound_refs: 128, inbound_invokes: 64, outbound_deps: 128, outbound_invokes: 32,
+           c_invoke: 8, master: [$this.smcbus, $this.lbus, $this.smsbus]}
