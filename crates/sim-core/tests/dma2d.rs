@@ -104,3 +104,45 @@ fn each_row_goes_from_its_source_pitch_to_its_destination_pitch() {
         );
     }
 }
+
+#[test]
+fn a_chunk_of_rows_holds_only_rows_of_one_block() {
+    // The memory in two banks of 512 KiB; 4 rows of 32 B at a pitch of
+    // 256 KiB: rows 0 and 1 are in bank 0, rows 2 and 3 in bank 1. A chunk
+    // ends where a run's block differs from the chunk's, so the copy is
+    // two chunks, each on its own bank's port.
+    let text = config(4).replace("latency: 0, slave", "banks: 2, latency: 0, slave");
+    let b = build_config(&text, ProfileRegistry::with_builtins()).expect("config");
+    let root = b.nu("root");
+    let pe = b.pe("root.dma");
+    let (src, dst) = (0x10_0000u64, 0x1f_0000u64);
+    let mut d = Descriptor::dma(pe, src, Range::from_len(dst, 512), 128);
+    if let Args::Dma { rows, .. } = &mut d.args {
+        *rows = Some(Rows {
+            count: 4,
+            bytes: 32,
+            src_stride: 0x4_0000,
+            dst_stride: 32,
+        });
+    }
+    let mut sim = b.sim;
+    sim.set_timeline(true);
+    sim.spawn(root, move |ctx: NuCtx| async move {
+        let h = ctx.invoke(d).await;
+        ctx.wait(h.addr, h.version).await;
+    });
+    let s = sim.run();
+    assert_eq!(s.fatal, None);
+    assert_eq!(s.tasks[0].chunks.len(), 2);
+    let read = |name: &str| {
+        s.resources
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .bytes
+    };
+    // Bank 0: rows 0 and 1 read; bank 1 (which also holds the destination):
+    // rows 2 and 3 read and the 128 B written.
+    assert_eq!(read("root.mem.b0.port"), 64);
+    assert_eq!(read("root.mem.b1.port"), 64 + 128);
+}

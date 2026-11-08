@@ -170,36 +170,79 @@ fn a_flush_empties_the_cache_without_traffic() {
     assert_eq!(bytes(&s, "root.hbm.b0.port"), 8 * LINE);
 }
 
-#[test]
-fn a_2d_copy_through_the_cache_stops_the_run() {
-    // 4 rows of 128 B from the buffer at a pitch of 256 B into the cached
-    // DRAM.
-    let b = built();
+/// Runs 2D copies of 4 rows of 128 B on the root's DMA engine, one after
+/// the other: `(src, dst, src_stride, dst_stride)` each.
+fn run_2d(b: Built, copies: &[(u64, u64, u64, u64)]) -> Stats {
     let root = b.nu("root");
-    let (hbm, buf) = (b.memory("root.hbm").base, b.memory("root.buf").base);
-    let mut d = Descriptor::dma(b.pe("root.dma"), buf, Range::from_len(hbm, 512), 512);
-    if let Args::Dma { rows, .. } = &mut d.args {
-        *rows = Some(sim_core::Rows {
-            count: 4,
-            bytes: 128,
-            src_stride: 256,
-            dst_stride: 128,
-        });
-    }
+    let pe = b.pe("root.dma");
+    let ds: Vec<Descriptor> = copies
+        .iter()
+        .map(|&(src, dst, ss, ds)| {
+            let mut d = Descriptor::dma(pe, src, Range::from_len(dst, 512), 512);
+            if let Args::Dma { rows, dst: to, .. } = &mut d.args {
+                *to = Addr(dst);
+                *rows = Some(sim_core::Rows {
+                    count: 4,
+                    bytes: 128,
+                    src_stride: ss,
+                    dst_stride: ds,
+                });
+            }
+            d.dst = Range::from_len(dst, (3 * ds + 128).div_ceil(512) * 512);
+            d.versioned = false;
+            d
+        })
+        .collect();
     let mut sim = b.sim;
     sim.spawn(root, move |ctx: NuCtx| async move {
-        let h = ctx.invoke(d).await;
-        ctx.wait(h.addr, h.version).await;
+        for d in ds {
+            let h = ctx.invoke(d).await;
+            ctx.wait_unversioned(h.addr).await;
+        }
     });
     let s = sim.run();
-    let f = s.fatal.expect("an error");
-    assert_eq!(
-        f.error,
-        sim_core::FatalError::Invalid(format!(
-            "a 2D copy through a cache is not modeled: the dst {hbm:#x} is in a cached DRAM"
-        ))
-    );
-    assert_eq!(f.gid, Some(0));
+    assert_eq!(s.fatal, None);
+    assert!(s.unfinished.is_empty());
+    s
+}
+
+#[test]
+fn a_2d_read_through_the_cache_reads_each_row_from_its_own_line() {
+    // 4 rows of 128 B at a pitch of 512 KiB: rows 0 and 1 are in channel 0
+    // (slice 0), rows 2 and 3 in channel 1 (slice 1), each in its own line.
+    // The first copy misses each row's line in its own channel and fills
+    // it into its own slice; the second hits each row in its slice.
+    let b = built();
+    let (hbm, buf) = (b.memory("root.hbm").base, b.memory("root.buf").base);
+    let pitch = 0x80000;
+    let s = run_2d(b, &[(hbm, buf, pitch, 128), (hbm, buf, pitch, 128)]);
+    let k = s.caches[0].counts;
+    assert_eq!((k.read_misses, k.read_hits), (4, 4));
+    assert_eq!(k.fill_bytes, 4 * LINE);
+    for c in 0..2 {
+        // Per channel: two misses of 128 B; per slice: two fills of a line,
+        // two read-outs and two hits of 128 B.
+        assert_eq!(bytes(&s, &format!("root.hbm.b{c}.port")), 2 * 128);
+        assert_eq!(bytes(&s, &format!("root.l2.b{c}.port")), 2 * LINE + 4 * 128);
+    }
+    // One chunk per row in each copy.
+    assert_eq!((s.tasks[0].chunks.len(), s.tasks[1].chunks.len()), (4, 4));
+}
+
+#[test]
+fn a_2d_store_through_the_cache_writes_each_row_into_its_own_slice() {
+    // 4 rows of 128 B from the buffer into the cached DRAM at a pitch of
+    // 512 KiB: two lines in each slice, allocated dirty.
+    let b = built();
+    let (hbm, buf) = (b.memory("root.hbm").base, b.memory("root.buf").base);
+    let s = run_2d(b, &[(buf, hbm, 128, 0x80000)]);
+    let k = s.caches[0].counts;
+    assert_eq!((k.write_allocs, k.allocs), (4, 4));
+    for c in 0..2 {
+        assert_eq!(bytes(&s, &format!("root.hbm.b{c}.port")), 0);
+        assert_eq!(bytes(&s, &format!("root.l2.b{c}.port")), 2 * 128);
+    }
+    assert_eq!(s.tasks[0].chunks.len(), 4);
 }
 
 #[test]

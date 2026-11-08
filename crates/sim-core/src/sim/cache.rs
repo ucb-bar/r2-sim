@@ -33,7 +33,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use crate::profile::{Args, Chunk, Descriptor, Half, PeId, Profile, TransferChunk};
+use crate::profile::{Args, Chunk, Descriptor, Half, PeId, Profile, Run, Runs, TransferChunk};
 use crate::resource::{Dir, PathHop};
 use crate::time::Cycle;
 use crate::tracer::RouteUse;
@@ -262,71 +262,97 @@ impl super::Sim {
     /// The cache bookkeeping of DMA `desc` on engine `pe` (module doc):
     /// redirects the chunks of `prof` that hit or write a cached line to
     /// its slice, and adds a write-back chunk after each chunk that evicts
-    /// a dirty line. A 2D copy with a side in a cached DRAM is an error:
-    /// the cache does not model rows.
+    /// a dirty line. A chunk of a 2D copy with a side in a cached DRAM
+    /// becomes one chunk per piece of each of its runs, cut at that side's
+    /// lines, each at its own address.
     pub(super) fn cache_chunks(
         &mut self,
         pe: PeId,
         desc: &Descriptor,
         prof: &mut Profile,
     ) -> Result<(), String> {
-        let Args::Dma { src, dst, rows, .. } = desc.args else {
+        let Args::Dma { src, dst, .. } = desc.args else {
             return Ok(());
         };
-        if rows.is_some() {
-            let side = [("src", src.0), ("dst", dst.0)]
-                .into_iter()
-                .find(|&(_, a)| self.cached(a).is_some());
-            if let Some((name, a)) = side {
-                return Err(format!(
-                    "a 2D copy through a cache is not modeled: the {name} {a:#x} is in a cached DRAM"
-                ));
-            }
-        }
         if !prof.chunks.iter().any(|c| c.transfer.is_some()) {
             return Ok(());
         }
         // A chunk with a side in a cached DRAM is cut at that side's line
-        // boundaries: one line per chunk.
-        let mut pieces: Vec<(Chunk, u64)> = Vec::with_capacity(prof.chunks.len());
+        // boundaries: one line per chunk. A chunk of a 2D copy is cut run
+        // by run, so each piece goes to its own line's slice or channel.
+        // Each piece keeps its source and destination address.
+        let mut pieces: Vec<(Chunk, u64, u64)> = Vec::with_capacity(prof.chunks.len());
         let mut at = 0u64;
+        let line_of = |a: u64| self.cached(a).map(|(ci, _)| self.caches[ci].cfg.line);
+        // The bytes from `a` to the end of its line (no limit uncached).
+        let to_line = |a: u64, l: Option<u64>| l.map_or(u64::MAX, |l| l - a % l);
         for c in std::mem::take(&mut prof.chunks) {
             let Some(t) = &c.transfer else {
-                pieces.push((c, at));
+                pieces.push((c, src.0 + at, dst.0 + at));
                 continue;
             };
+            if let Some(runs) = &t.runs {
+                let first = runs.list[0];
+                let (ls, ld) = (line_of(first.src), line_of(first.dst));
+                if ls.is_none() && ld.is_none() {
+                    pieces.push((c, first.src, first.dst));
+                    continue;
+                }
+                for r in runs.list.iter() {
+                    let mut off = 0;
+                    while off < r.bytes {
+                        let (sa, da) = (r.src + off, r.dst + off);
+                        let k = (r.bytes - off).min(to_line(sa, ls)).min(to_line(da, ld));
+                        let mut p = c.clone();
+                        let pt = p.transfer.as_mut().expect("a transfer");
+                        pt.bytes = k;
+                        pt.runs = Some(Runs {
+                            list: Rc::from([Run {
+                                src: sa,
+                                dst: da,
+                                bytes: k,
+                            }]),
+                            src_contiguous: false,
+                            dst_contiguous: false,
+                            min_cycles: 1,
+                        });
+                        for u in p.routes.iter_mut().flatten() {
+                            u.bytes = k;
+                        }
+                        pieces.push((p, sa, da));
+                        off += k;
+                    }
+                }
+                continue;
+            }
             let (n, start) = (t.bytes, at);
             at += n;
-            let line_of = |a: u64| self.cached(a).map(|(ci, _)| self.caches[ci].cfg.line);
             let (ls, ld) = (line_of(src.0 + start), line_of(dst.0 + start));
             if ls.is_none() && ld.is_none() {
-                pieces.push((c, start));
+                pieces.push((c, src.0 + start, dst.0 + start));
                 continue;
             }
             let mut off = 0;
             while off < n {
-                let run = |base: u64, l: Option<u64>| {
-                    l.map_or(u64::MAX, |l| l - ((base + start + off) % l))
-                };
-                let k = (n - off).min(run(src.0, ls)).min(run(dst.0, ld));
+                let (sa, da) = (src.0 + start + off, dst.0 + start + off);
+                let k = (n - off).min(to_line(sa, ls)).min(to_line(da, ld));
                 let mut p = c.clone();
                 let pt = p.transfer.as_mut().expect("a transfer");
                 pt.bytes = k;
                 for u in p.routes.iter_mut().flatten() {
                     u.bytes = k;
                 }
-                pieces.push((p, start + off));
+                pieces.push((p, sa, da));
                 off += k;
             }
         }
         let mut out: Vec<Chunk> = Vec::with_capacity(pieces.len());
-        for (i, (mut c, off)) in pieces.into_iter().enumerate() {
+        for (i, (mut c, sa, da)) in pieces.into_iter().enumerate() {
             let Some(t) = c.transfer.as_mut() else {
                 out.push(c);
                 continue;
             };
             let n = t.bytes;
-            let (sa, da) = (src.0 + off, dst.0 + off);
             let mut wbs = Vec::new();
             if let Some((ci, ch)) = self.cached(sa) {
                 let line = self.caches[ci].cfg.line;
