@@ -289,6 +289,11 @@ impl FuncPlane {
         }
     }
 
+    /// True when the plane keeps data (a worker applies the ops).
+    pub fn has_data(&self) -> bool {
+        matches!(self, FuncPlane::Worker { .. })
+    }
+
     /// True when the worker has failed. Cheap; for periodic polling.
     pub fn failed(&self) -> bool {
         match self {

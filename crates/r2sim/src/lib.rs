@@ -22,7 +22,7 @@ use sim_core::{build_config_file, Built, FatalError, ProfileRegistry, SimWarning
 /// The command line.
 pub const USAGE: &str = "usage: r2sim run --config C --program rv [--param args=NAME] [--param limit=N] \
 [--functional null|builtin|python] [--image FILE.toml] [--image-out FILE.safetensors] [--stats OUT] [--timeline] [--thread-timeline FILE.jsonl] [--quantize tile|none] \
-[--cocharge longest|own] [--flow readyvalid|ticket] [--phase-stats] [--operand-reuse none|row_panel] [--acc-buffer BYTES] [--set PATH=VALUE ...] [--trace-out DIR [--bin CYCLES] [--window A:B] [--node PATH]] [--trace-raw DIR [--trace-zstd] [--trace-config FILE]] [--no-diagnostics]
+[--cocharge longest|own] [--flow readyvalid|ticket] [--null-loads error|zero] [--phase-stats] [--operand-reuse none|row_panel] [--acc-buffer BYTES] [--set PATH=VALUE ...] [--trace-out DIR [--bin CYCLES] [--window A:B] [--node PATH]] [--trace-raw DIR [--trace-zstd] [--trace-config FILE]] [--no-diagnostics]
        r2sim kernels: prints the Muon kernel registry as JSON (the key kernels of a plug-in's configuration)";
 
 /// A functional backend of the command line.
@@ -171,6 +171,10 @@ pub struct Options {
     /// `--no-diagnostics`: no open-pending report and no late-consumer
     /// check.
     pub no_diagnostics: bool,
+    /// `--null-loads zero`: a load on a functional plane without data
+    /// returns zeros with its timing ([`sim_core::Sim::set_zero_loads`]);
+    /// `error` (the default) stops the run.
+    pub zero_loads: bool,
     /// The flags that change the model besides `--set` (`--acc-buffer`,
     /// `--operand-reuse`, `--quantize`, `--cocharge`, `--flow`), as
     /// `"--flag value"` in command-line order, for the raw manifest.
@@ -288,6 +292,10 @@ struct Out<'a> {
     /// configuration's).
     cocharge: &'static str,
     flow: &'static str,
+    /// `--null-loads zero`: "zero" (the loads answered with zeros are
+    /// `stats.zero_loads`); left out without the option.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    null_loads: Option<&'static str>,
     end_time: u64,
     /// The scalar utilization (busy / end) of the Neutrino that runs the
     /// program (the root for an RV run): at 1 its program is the
@@ -407,6 +415,7 @@ fn execute(
         b.sim.set_open_pending_report(false);
         b.sim.set_late_consumer_check(false);
     }
+    b.sim.set_zero_loads(a.zero_loads);
     if let Some(q) = a.quantize {
         b.sim.set_atlas_quantize(q);
     }
@@ -623,6 +632,7 @@ fn execute(
             Some(sim_core::Flow::ReadyValid) => "readyvalid",
             Some(sim_core::Flow::Ticket) => "ticket",
         },
+        null_loads: a.zero_loads.then_some("zero"),
         end_time: stats.end_time,
         driver_scalar_utilization: res
             .iter()
@@ -743,6 +753,12 @@ fn print_summary(out: &Out, stats: &Stats, nodes: &[String]) {
         out.end_time, out.driver_scalar_utilization, out.wall_seconds, out.events
     );
     println!("  {spread}");
+    if out.null_loads.is_some() {
+        println!(
+            "  --null-loads zero: {} loads without data returned zeros (timing only)",
+            stats.zero_loads
+        );
+    }
     for c in out.culprits.iter().take(5) {
         println!(
             "  culprit {:<24} {:>6.1}% of chunk cycles, utilization {:.3}",

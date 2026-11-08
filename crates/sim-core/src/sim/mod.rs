@@ -469,6 +469,9 @@ pub struct Sim {
     /// The tracer of the run; `None`: no observation point does anything.
     tracer: Option<Box<dyn Tracer>>,
     race: RaceCheck,
+    /// A load from a plane without data returns zeros
+    /// ([`Sim::set_zero_loads`]).
+    zero_loads: bool,
     stats: Stats,
 }
 
@@ -529,6 +532,7 @@ impl Sim {
             extra: None,
             tracer: None,
             race: RaceCheck::Fatal,
+            zero_loads: false,
             stats: Stats::default(),
         }
     }
@@ -584,6 +588,18 @@ impl Sim {
     /// issued its waiters.
     pub fn set_open_pending_report(&mut self, on: bool) {
         self.open_pending_report = on;
+    }
+
+    /// With `on`, a load on a functional plane without data (every backend
+    /// `null`) returns zeros instead of stopping the run. Its timing is a
+    /// load's on any backend: the access to the memory and its wait for
+    /// the writers before it are charged as before; only the bytes are
+    /// zeros. A program must take only the timing from such a load, not an
+    /// address or a decision. [`Stats::zero_loads`] counts these loads.
+    /// Default off: such a load stops the run ("the Null backend has no
+    /// data").
+    pub fn set_zero_loads(&mut self, on: bool) {
+        self.zero_loads = on;
     }
 
     /// What a racy load does (default: stop the run).
@@ -2367,6 +2383,19 @@ impl Sim {
         let seq_needed = self.writers.max_seq(&range);
         let emitted = self.func_seq;
         let plane = self.plane.as_mut().expect("functional plane");
+        if self.zero_loads && !plane.has_data() {
+            self.stats.zero_loads += 1;
+            self.stats.loads.push(LoadRec {
+                time: self.now,
+                nu,
+                addr,
+                len,
+                seq_needed,
+                emitted,
+                applied: 0,
+            });
+            return self.respond(nu, Response::Bytes(vec![0; len as usize]));
+        }
         match plane.load(seq_needed, addr, len, self.now) {
             Ok(reply) => {
                 self.stats.loads.push(LoadRec {

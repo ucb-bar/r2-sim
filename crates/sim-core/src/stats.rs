@@ -389,6 +389,11 @@ pub struct Stats {
     pub func_ops: u64,
     /// Functional sync points, one per load, in order.
     pub loads: Vec<LoadRec>,
+    /// Loads answered with zeros by a functional plane without data
+    /// ([`crate::Sim::set_zero_loads`]); 0 when the option is off. Not in
+    /// the stats JSON when 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub zero_loads: u64,
     /// The wall-clock timeline of the timing thread and the functional
     /// worker, when on ([`crate::Sim::set_thread_timeline`]); ordered by
     /// start. Not in the stats JSON.
@@ -457,4 +462,9 @@ pub struct Mark {
     pub name: String,
     /// Per resource: `[busy, culprit, delay]` cycles.
     pub res: Vec<[u64; 3]>,
+}
+
+/// True for 0 (a field left out of the stats JSON).
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }

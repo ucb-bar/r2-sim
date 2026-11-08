@@ -101,6 +101,13 @@ fn parse(argv: &[String]) -> Result<Options, String> {
                     f => return Err(format!("--flow {f}")),
                 })
             }
+            "--null-loads" => {
+                a.zero_loads = match val()?.as_str() {
+                    "zero" => true,
+                    "error" => false,
+                    v => return Err(format!("--null-loads {v} (error or zero)")),
+                }
+            }
             "--quantize" => {
                 a.quantize = Some(match val()?.as_str() {
                     "tile" => true,

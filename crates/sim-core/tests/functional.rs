@@ -143,6 +143,57 @@ fn load_with_the_null_backend_is_fatal() {
     ));
 }
 
+/// A DMA copies 512 B from the DRAM into the SMEM, then the program loads
+/// the first 8 B there, on `backend` (none: every backend `null`) with
+/// zero loads `zero`; the run and the bytes loaded.
+fn copy_then_load(backend: Option<Builtin>, zero: bool) -> (sim_core::Stats, Vec<u8>) {
+    let n = node(Knobs::default());
+    let d = n.dma(0, 0, 512);
+    let mut sim = n.sim;
+    if let Some(b) = backend {
+        sim.set_functional(Box::new(b));
+        sim.init_memory(Addr(DRAM), (1..=8u8).collect());
+    }
+    sim.set_zero_loads(zero);
+    let got = Rc::new(RefCell::new(Vec::new()));
+    let got2 = got.clone();
+    sim.spawn(n.nu, move |ctx: NuCtx| async move {
+        let h = ctx.invoke(d).await;
+        ctx.wait(h.addr, h.version).await;
+        *got2.borrow_mut() = ctx.load(Addr(SMEM), 8).await;
+    });
+    let s = sim.run();
+    let bytes = got.borrow().clone();
+    (s, bytes)
+}
+
+#[test]
+fn a_zero_load_on_the_null_backend_returns_zeros_with_the_load_s_timing() {
+    // With data, the load returns the copied bytes; on the null backend
+    // with zero loads it returns zeros at the same cycle, and the run ends
+    // at the same cycle.
+    let (data, got) = copy_then_load(Some(Builtin::new()), false);
+    assert_eq!(data.fatal, None);
+    assert_eq!(got, (1..=8u8).collect::<Vec<_>>());
+    assert_eq!(data.zero_loads, 0);
+    let (null, zeros) = copy_then_load(None, true);
+    assert_eq!(null.fatal, None);
+    assert_eq!(zeros, vec![0; 8]);
+    assert_eq!(null.zero_loads, 1);
+    assert_eq!(null.loads.len(), 1);
+    assert_eq!(null.loads[0].time, data.loads[0].time);
+    assert_eq!(null.end_time, data.end_time);
+    // The option changes nothing on a backend with data.
+    let (with, _) = copy_then_load(Some(Builtin::new()), true);
+    assert_eq!((with.end_time, with.zero_loads), (data.end_time, 0));
+    // Without the option the load stops the run, as before.
+    let (off, _) = copy_then_load(None, false);
+    match off.fatal.expect("an error").error {
+        FatalError::Func { seq: 0, msg } => assert_eq!(msg, "the Null backend has no data"),
+        e => panic!("{e:?}"),
+    }
+}
+
 fn racy(check: RaceCheck) -> sim_core::Stats {
     let n = node(Knobs::default());
     let x = smem(0, MAT);
