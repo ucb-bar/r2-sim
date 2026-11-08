@@ -235,8 +235,10 @@ pub enum PeParams {
         /// the previous one's departure plus that chunk's bytes over this
         /// rate; a chunk's first hop starts no earlier than its request
         /// reaches the source. A busy hop that starts a chunk later does
-        /// not hold back the next request. `None`: no pace (every chunk
-        /// as early as its source allows).
+        /// not hold back the next request. The engine books a chunk's
+        /// windows when its request departs, so requests that the pace or
+        /// an in-flight pool holds back take the hops in departure order.
+        /// `None`: no pace (every chunk as early as its source allows).
         request_rate: Option<Ratio>,
     },
     /// A tensor unit.

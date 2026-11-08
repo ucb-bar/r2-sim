@@ -320,6 +320,10 @@ struct Running {
     /// The read request's trip from the engine to the source block (for a
     /// round-trip pool).
     request: Cycle,
+    /// A paced engine: the engine's issue cycle of the next chunk when it
+    /// is earlier than the chunk's event (its booking waited for its
+    /// request's departure, or the previous one did).
+    at: Option<Cycle>,
 }
 
 struct Pe {
@@ -3193,6 +3197,7 @@ impl Sim {
                 // `request` for a round-trip pool.
                 src_latency: fill.saturating_sub(request),
                 request,
+                at: None,
             });
             if nchunks == 0 {
                 self.finish_task(pe, nu, t);
@@ -3225,6 +3230,10 @@ impl Sim {
     /// Without an outstanding cap only the last chunk gets an end event,
     /// at the latest end of all of them.
     fn issue_chunk(&mut self, pe: PeId, nu: NeutrinoId, t: TaskId) {
+        if let Some(d) = self.defer_departure(pe, nu, t) {
+            self.queue.push(d, Event::ChunkIssue { pe, nu, task: t });
+            return;
+        }
         let p = &self.pes[pe.0 as usize];
         let capped = p.cfg.max_outstanding != u32::MAX;
         let r = &p.running[running_pos(p, nu, t)];
@@ -3243,14 +3252,21 @@ impl Sim {
         } else {
             ((bytes as u128 * rate.den as u128).div_ceil(rate.num as u128) as u64).max(min)
         };
+        let at = r.at.unwrap_or(self.now);
         let end = self.reserve_chunk(pe, nu, t, capped);
         let p = &mut self.pes[pe.0 as usize];
         let ri = running_pos(p, nu, t);
         let r = &mut p.running[ri];
         r.last_end = r.last_end.max(end);
         if r.next < r.profile.chunks.len() {
+            // The engine issues the next chunk `issue` cycles after this
+            // one, also when this one's booking waited for its departure.
+            let next = at + issue;
+            if next < self.now {
+                r.at = Some(next);
+            }
             self.queue
-                .push(self.now + issue, Event::ChunkIssue { pe, nu, task: t });
+                .push(next.max(self.now), Event::ChunkIssue { pe, nu, task: t });
             return;
         }
         if !capped {
@@ -3262,6 +3278,12 @@ impl Sim {
         if p.booking == Some((nu, t)) {
             p.booking = p.book_queue.pop_front();
             if let Some((n2, t2)) = p.booking {
+                // At the engine's issue cycle of this chunk, also when its
+                // booking waited for its departure.
+                if at < self.now {
+                    let i2 = running_pos(p, n2, t2);
+                    p.running[i2].at = Some(at);
+                }
                 self.queue.push(
                     self.now,
                     Event::ChunkIssue {
@@ -3274,6 +3296,39 @@ impl Sim {
         }
     }
 
+    /// A paced engine books a chunk when its request departs, not when it
+    /// issues the chunk: the departure of the next chunk of `t` when it is
+    /// later than now (the chunk's issue cycle is kept for its booking);
+    /// `None` to book now. A request that departs later because of the
+    /// pace or an in-flight pool thus takes its windows in departure
+    /// order, as the requests reach the slices.
+    fn defer_departure(&mut self, pe: PeId, nu: NeutrinoId, t: TaskId) -> Option<Cycle> {
+        if self.zero_time {
+            return None;
+        }
+        let now = self.now;
+        let p = &mut self.pes[pe.0 as usize];
+        let crate::config::PeParams::Dma {
+            request_rate: Some(_),
+            ..
+        } = p.cfg.params
+        else {
+            return None;
+        };
+        let next = p.request_next;
+        let ri = running_pos(p, nu, t);
+        let r = &mut p.running[ri];
+        let at = r.at.unwrap_or(now);
+        let earliest = at.max(r.fill) + r.profile.chunks[r.next].latency;
+        let departure = earliest.saturating_sub(r.src_latency + r.request).max(next);
+        if departure > now {
+            r.at = Some(at);
+            Some(departure)
+        } else {
+            None
+        }
+    }
+
     /// The next chunk of transfer `t` is due: issued unless the
     /// outstanding cap holds it until a chunk ends.
     fn chunk_issue(&mut self, pe: PeId, nu: NeutrinoId, t: TaskId) {
@@ -3283,6 +3338,7 @@ impl Sim {
         let r = &mut p.running[ri];
         if r.next - r.ended >= cap {
             r.held = true;
+            r.at = None;
             return;
         }
         self.issue_chunk(pe, nu, t);
@@ -3311,7 +3367,7 @@ impl Sim {
         let i = r.next;
         r.next += 1;
         let chunk = &r.profile.chunks[i];
-        let earliest = self.now.max(r.fill) + chunk.latency;
+        let earliest = r.at.take().unwrap_or(self.now).max(r.fill) + chunk.latency;
         let (src_latency, request) = (r.src_latency, r.request);
         let gid = r.gid;
         // The profile lives in the PE; a moved-out demand avoids a borrow of
