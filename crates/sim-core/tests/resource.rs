@@ -313,6 +313,27 @@ fn the_free_slots_are_refused_when_they_end_later() {
     assert_eq!(r.stats()[port.0 as usize].busy_cycles, 3 * 50 + 4 * 162);
 }
 
+#[test]
+fn a_compute_chunk_starts_on_the_slots_that_free_after_its_earliest_cycle() {
+    // Another chunk holds all 4 slots for [0, 10). Then a copy holds one
+    // slot in windows of 8 cycles, one every 12 cycles from 12 to 400, so
+    // the 4 slots are never free together for 40 cycles before 400.
+    let (mut r, port, array) = port_with_dma(4, 10);
+    for t in (12..400).step_by(12) {
+        let g = r.reserve_path(&[hop(port, 8 * 64, 0)], 64, t).unwrap();
+        assert_eq!((g.start, g.end), (t, t + 8));
+    }
+    // A port-bound chunk: 10240 B (160 beats) and 32 array cycles. With
+    // every slot it takes 40 cycles and waits for [400, 440); at its
+    // earliest cycle no slot is free. From cycle 10, when the first chunk
+    // frees its slots, it runs on the 3 that stay free: ceil(160 / 3) = 54
+    // cycles, [10, 64).
+    let g = r
+        .reserve(&[Demand::work(array, 32), Demand::read(port, 10240)], 0)
+        .unwrap();
+    assert_eq!((g.start, g.end), (10, 64));
+}
+
 /// A data resource of `bw` B/cycle in beats of `beat` bytes.
 fn data(r: &mut Resources, name: &str, bw: u64, beat: u64) -> ResourceId {
     let id = r.add_flow(name, Kind::Bandwidth, Ratio::int(bw));

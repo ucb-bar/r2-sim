@@ -116,6 +116,10 @@ impl Demand {
     }
 }
 
+/// The most starts a compute chunk's narrow option tries (r2sim spec
+/// Section 5.4).
+const NARROW_STARTS: usize = 16;
+
 /// Fixed-point units of one slot: usages and capacities are integer
 /// multiples of `1 / SCALE` slot. 2^16 x 720,720 is exact for every
 /// power-of-two beat ratio up to 2^16 and every clock denominator up to 16;
@@ -812,6 +816,8 @@ pub struct Resources {
     /// The (usage, length) of a compute chunk's narrow option (kept
     /// across chunks).
     narrow_plan: Vec<(u64, u64)>,
+    /// The starts of a compute chunk's narrow option (kept across chunks).
+    narrow_from: Vec<Cycle>,
     /// The in-flight pools (r2sim spec Section 5.6, Rule S5.11).
     pools: Vec<Pool>,
 }
@@ -916,6 +922,7 @@ impl Resources {
             own: Vec::new(),
             plan: Vec::new(),
             narrow_plan: Vec::new(),
+            narrow_from: Vec::new(),
             pools: Vec::new(),
         }
     }
@@ -1112,19 +1119,25 @@ impl Resources {
         }
         let mut end = t + own.iter().map(|o| o.charged).max().expect("nonempty");
         // Starting on the free slots (r2sim spec Section 5.7): a chunk that its full
-        // usage delays may start at `earliest` on the slots free there and
-        // run longer, if it then ends strictly sooner.
+        // usage delays may start at `earliest`, or at a later cycle before
+        // its full start at which a data resource frees slots, on the slots
+        // free there and run longer, if it then ends strictly sooner.
         if own_mode && t > earliest {
             let mut plan = std::mem::take(&mut self.narrow_plan);
-            if let Some((t2, e2)) = self.narrow(own, earliest, &mut plan) {
-                if e2 < end {
-                    (t, end) = (t2, e2);
-                    for (o, &(u, c)) in own.iter_mut().zip(&plan) {
-                        (o.usage, o.charged) = (u, c);
+            let mut froms = std::mem::take(&mut self.narrow_from);
+            self.narrow_starts(own, earliest, t, &mut froms);
+            for &from in &froms {
+                if let Some((t2, e2)) = self.narrow(own, from, &mut plan) {
+                    if e2 < end {
+                        (t, end) = (t2, e2);
+                        for (o, &(u, c)) in own.iter_mut().zip(&plan) {
+                            (o.usage, o.charged) = (u, c);
+                        }
                     }
                 }
             }
             self.narrow_plan = plan;
+            self.narrow_from = froms;
         }
         // Step 4.
         for (i, o) in own.iter().enumerate() {
@@ -1179,6 +1192,30 @@ impl Resources {
             None if own_mode => f.work_window(t, o.amount, o.util),
             None => fixed,
         }
+    }
+
+    /// The starts of a compute chunk's narrow option: `earliest`, then
+    /// the cycles in `(earliest, t)` at which a data resource of `own`
+    /// frees slots, at most [`NARROW_STARTS`] in all.
+    fn narrow_starts(&self, own: &[Own], earliest: Cycle, t: Cycle, out: &mut Vec<Cycle>) {
+        out.clear();
+        out.push(earliest);
+        for o in own.iter().filter(|o| o.beats.is_some()) {
+            let f = self.flow(o.resource);
+            let mut prev = f.used_at(earliest);
+            for &(at, v) in f.used.range(f.keys_to(earliest)..) {
+                if at >= t {
+                    break;
+                }
+                if v < prev {
+                    out.push(at);
+                }
+                prev = v;
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out.truncate(NARROW_STARTS);
     }
 
     /// The narrow option of a compute chunk (r2sim spec Section 5.7, starting on the
