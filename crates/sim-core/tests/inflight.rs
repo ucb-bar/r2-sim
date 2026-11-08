@@ -361,10 +361,10 @@ fn a_round_trip_load_holds_from_its_request_to_its_data() {
 
 /// A root with an L2 (a scratch of latency `l2`, 4096 B/cycle) and one gpc
 /// whose data link to the root (latency 20, no rate) has the pool
-/// `pool` (bytes, round trip); the gpc has four SMs, each with an SMEM, a
-/// link of 1024 B/cycle and latency 10 to the gpc's bus, and a DMA engine
-/// of latency 50 and 64 transfers.
-fn gpc(l2: u64, pool: u64) -> Built {
+/// `pool` (bytes, round trip) with a tail of `tail` cycles; the gpc has
+/// four SMs, each with an SMEM, a link of 1024 B/cycle and latency 10 to
+/// the gpc's bus, and a DMA engine of latency 50 and 64 transfers.
+fn gpc(l2: u64, pool: u64, tail: u64) -> Built {
     let sm = |i: u32| {
         format!(
             "        - name: sm{i}
@@ -400,7 +400,7 @@ device:
       fabric:
         - {{name: clsbus}}
         - {{name: clcbus, control: true}}
-        - {{name: clsbus_to_sbus, topology: link, from: $this.clsbus, to: $parent.sbus, latency: 20, inflight_bytes: {pool}, inflight_hold: round_trip}}
+        - {{name: clsbus_to_sbus, topology: link, from: $this.clsbus, to: $parent.sbus, latency: 20, inflight_bytes: {pool}, inflight_hold: round_trip, inflight_tail: {tail}}}
         - {{name: clcbus_to_cbus, topology: link, from: $this.clcbus, to: $parent.cbus, bw_bytes: 128, control: true}}
       memory:
         - {{name: sync, type: sync, addr: [[0xF00000, 0x1000000]]}}
@@ -418,9 +418,9 @@ device:
 const GPC_POOL: &str = "root.gpc0.clsbus_to_sbus.inflight";
 
 /// `n` reads of 1 KiB from the L2 into each SM's SMEM by its engine, all
-/// issued at once; the run and the bytes read.
-fn gpc_reads(l2: u64, pool: u64, n: u64) -> (Stats, u64) {
-    let b = gpc(l2, pool);
+/// issued at once, with a pool tail of `tail`; the run and the bytes read.
+fn gpc_reads(l2: u64, pool: u64, tail: u64, n: u64) -> (Stats, u64) {
+    let b = gpc(l2, pool, tail);
     let l2_base = b.memory("root.l2").base;
     let op = b.sim.profiles().lookup("dma").unwrap();
     let mut work = Vec::new();
@@ -472,9 +472,9 @@ fn gpc_reads(l2: u64, pool: u64, n: u64) -> (Stats, u64) {
     (s, 4 * n * 1024)
 }
 
-/// The hold of one 1 KiB read alone, in cycles.
-fn gpc_hold(l2: u64) -> f64 {
-    let (s, bytes) = gpc_reads(l2, 4096, 1);
+/// The hold of one 1 KiB read alone with a pool tail of `tail`, in cycles.
+fn gpc_hold(l2: u64, tail: u64) -> f64 {
+    let (s, bytes) = gpc_reads(l2, 4096, tail, 1);
     // Four reads, one per SM, each alone on its SM; the pool of 4 KiB holds
     // all four at once.
     pool(&s, GPC_POOL).held_cycles / bytes as f64
@@ -487,12 +487,12 @@ fn a_gpc_with_a_round_trip_pool_reads_its_bytes_over_its_round_trip() {
     // no rate), the data's cycle on the SM link (the cycle on the L2 port
     // overlaps it) and the SM link's 10 to the engine: L2 + 61. The
     // engine's latency (50) is before the request leaves and is not held.
-    let (h100, h300) = (gpc_hold(100), gpc_hold(300));
+    let (h100, h300) = (gpc_hold(100, 0), gpc_hold(300, 0));
     assert_eq!((h100, h300), (161.0, 361.0));
     // 64 reads per SM through a pool of 8 KiB: the gpc reads 8 KiB per
     // hold, within a few percent.
     let rate = |l2: u64| {
-        let (s, bytes) = gpc_reads(l2, 8192, 64);
+        let (s, bytes) = gpc_reads(l2, 8192, 0, 64);
         bytes as f64 / s.end_time as f64
     };
     let (r100, r300) = (rate(100), rate(300));
@@ -502,6 +502,52 @@ fn a_gpc_with_a_round_trip_pool_reads_its_bytes_over_its_round_trip() {
     }
     // A longer L2 latency gives the lower rate.
     assert!(r300 < r100 * 0.5, "{r300} vs {r100}");
+}
+
+#[test]
+fn a_pool_tail_extends_the_round_trip_hold_to_the_data_s_use() {
+    // A tail of 40 cycles: the uncontended hold is L2 + 61 + 40, and the
+    // data's arrival (the read's end) does not move.
+    assert_eq!(gpc_hold(100, 40), 201.0);
+    let end = |tail| gpc_reads(100, 4096, tail, 1).0.tasks[0].complete;
+    assert_eq!(end(0), end(40));
+    // 64 reads per SM through a pool of 8 KiB: the gpc reads 8 KiB per
+    // hold of 201 cycles, within a few percent, and slower than without
+    // the tail.
+    let rate = |tail: u64| {
+        let (s, bytes) = gpc_reads(100, 8192, tail, 64);
+        bytes as f64 / s.end_time as f64
+    };
+    let (r0, r40) = (rate(0), rate(40));
+    let want = 8192.0 / 201.0;
+    assert!((r40 / want - 1.0).abs() < 0.05, "{r40} vs {want}");
+    assert!(r40 < r0, "{r40} vs {r0}");
+}
+
+#[test]
+fn inflight_tail_needs_a_round_trip_pool() {
+    let build = |link: &str| build_config(&node_text(link), ProfileRegistry::with_builtins());
+    let ok = ", inflight_bytes: 512, inflight_hold: round_trip, inflight_tail: 43";
+    if let Err(e) = build(ok) {
+        panic!("{}", e.0);
+    }
+    for (link, want) in [
+        (
+            ", inflight_bytes: 512, inflight_tail: 43",
+            "root.sm0.smsbus_to_sbus: inflight_tail needs inflight_hold: round_trip",
+        ),
+        (
+            ", inflight_bytes: 512, inflight_hold: link, inflight_tail: 43",
+            "root.sm0.smsbus_to_sbus: inflight_tail needs inflight_hold: round_trip",
+        ),
+        (
+            ", inflight_tail: 43",
+            "root.sm0.smsbus_to_sbus: inflight_tail needs inflight_bytes",
+        ),
+    ] {
+        let e = build(link).err().unwrap().0;
+        assert!(e.contains(want), "{e}");
+    }
 }
 
 #[test]

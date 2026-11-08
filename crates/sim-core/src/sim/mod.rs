@@ -786,6 +786,15 @@ impl Sim {
         self.topo.set_link_pool(link, ab, pool);
     }
 
+    /// Extends the round-trip holds of the pool of fabric link `link` in
+    /// direction `ab` (see [`Sim::set_link_pool`]) by `tail` cycles past
+    /// the data's arrival at the requester (r2sim spec Section 5.6, Rule
+    /// S5.11).
+    pub fn set_link_pool_tail(&mut self, link: usize, ab: bool, tail: Cycle) {
+        let pool = self.topo.link_pool(link, ab).expect("a link with a pool");
+        self.res.set_pool_tail(pool, tail);
+    }
+
     /// Gives fabric link `link` a write channel per direction.
     pub fn set_link_wr(&mut self, link: usize, ab: Lane, ba: Lane) {
         self.topo.set_link_wr(link, ab, ba);

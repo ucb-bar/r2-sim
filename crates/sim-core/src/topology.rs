@@ -337,6 +337,11 @@ impl Topology {
         self.links[link].pool[usize::from(!ab)] = Some(pool);
     }
 
+    /// The in-flight pool of fabric link `link` in direction `ab`.
+    pub(crate) fn link_pool(&self, link: usize, ab: bool) -> Option<u32> {
+        self.links[link].pool[usize::from(!ab)]
+    }
+
     pub(crate) fn set_link_wr(&mut self, link: usize, ab: Lane, ba: Lane) {
         self.finished = false;
         let l = &mut self.links[link];

@@ -580,6 +580,10 @@ pub(crate) struct Pool {
     /// The hold covers the requester's round trip (`inflight_hold:
     /// round_trip`) instead of the link (rule 7).
     round_trip: bool,
+    /// Cycles a round-trip hold lasts past the data's arrival at the
+    /// requester (`inflight_tail`): the requester's own path to the data's
+    /// use.
+    tail: Cycle,
     /// Bytes held from each key until the next one; 0 after the last.
     used: VecDeque<(Cycle, u64)>,
     peak: u64,
@@ -1396,12 +1400,19 @@ impl Resources {
             resource,
             cap: bytes,
             round_trip,
+            tail: 0,
             used: VecDeque::new(),
             peak: 0,
             held: 0,
             waited: 0,
         });
         self.pools.len() as u32 - 1
+    }
+
+    /// Extends the round-trip holds of pool `pool` by `tail` cycles past
+    /// the data's arrival at the requester.
+    pub fn set_pool_tail(&mut self, pool: u32, tail: Cycle) {
+        self.pools[pool as usize].tail = tail;
     }
 
     /// Reserves a protocol message of `hop.amount` bytes on one hop
@@ -1632,7 +1643,7 @@ impl Resources {
                 let pool = &pools[m.pool as usize];
                 let round = pool.round_trip && on_read;
                 let (back, h1) = if round {
-                    (admit.src_latency + admit.request, arrival)
+                    (admit.src_latency + admit.request, arrival + pool.tail)
                 } else {
                     (admit.src_latency + at.saturating_sub(m.skip), h1)
                 };
