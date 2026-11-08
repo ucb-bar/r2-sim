@@ -495,6 +495,35 @@ fn a_fractional_capacity_has_whole_slots_by_cycle() {
 }
 
 #[test]
+fn a_chunk_within_the_whole_slots_of_every_cycle_moves_its_beats_each_cycle() {
+    // A link of 276 B/cycle in 32 B beats: 8.625 slots, 8 or 9 in each
+    // cycle. A 64 B chunk at a 32 B/cycle master holds one slot, which
+    // every cycle has: 2 beats in 2 cycles from any start, and a stream of
+    // such chunks fills the link. (Before: a share of 1 / 8.625 of each
+    // cycle's slots, 18 slots for 2 beats, mostly 3 cycles.)
+    let mut r = Resources::new();
+    let link = data(&mut r, "link", 276, 32);
+    for t in 0..16 {
+        let g = r.reserve_path(&[hop(link, 64, 0)], 32, 100 * t).unwrap();
+        assert_eq!(g.end - g.start, 2, "from {}", 100 * t);
+    }
+    let mut r = Resources::new();
+    let link = data(&mut r, "link", 276, 32);
+    let mut end = 0;
+    for _ in 0..2000 {
+        end = end.max(r.reserve_path(&[hop(link, 64, 0)], 32, 0).unwrap().end);
+    }
+    let rate = 2000.0 * 64.0 / end as f64;
+    assert!(rate > 0.98 * 276.0, "{rate}");
+    // A chunk above the whole slots of a cycle keeps the slot rule: the
+    // whole capacity moves 9 beats in the slots of cycles 0 and 1 (8 + 9
+    // or 9 + 8).
+    let mut r = Resources::new();
+    let link = data(&mut r, "link", 276, 32);
+    assert_eq!(whole_end(&mut r, link, 32, 17, 0), 2);
+}
+
+#[test]
 fn eight_beats_on_a_whole_7_8_port_take_9_or_10_cycles() {
     // A chunk that holds the whole 7/8 port: 8 beats need 8 slots, and the
     // window from t0 holds them in 10 cycles if it contains two slot-less

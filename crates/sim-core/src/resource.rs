@@ -290,8 +290,9 @@ impl FlowResource {
     }
 
     /// Whole cycles from `t0` for `beats` at `u` slots (r2sim spec Section 5.2): with
-    /// an integer capacity `ceil(beats / u)`; otherwise the chunk moves u
-    /// / C of the slots that exist in its window, so it needs `N =
+    /// an integer capacity, or a usage within `floor(C)` (the whole slots
+    /// that every cycle has), `ceil(beats / u)`; otherwise the chunk moves
+    /// u / C of the slots that exist in its window, so it needs `N =
     /// ceil(beats x C / u)` of them (`beats` when it holds the whole
     /// capacity), and its window ends at the cycle that holds the N-th. At
     /// least one cycle.
@@ -300,6 +301,11 @@ impl FlowResource {
         let Some((p, q)) = self.frac else {
             return Self::dur(beats, u);
         };
+        // A usage within the whole slots that every cycle has moves its
+        // slots' beats in every cycle.
+        if u <= (p / q) * SCALE {
+            return Self::dur(beats, u);
+        }
         let n = if u >= self.cap {
             beats as u128
         } else {
