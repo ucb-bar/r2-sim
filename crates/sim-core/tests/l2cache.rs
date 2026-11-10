@@ -39,11 +39,14 @@ device:
 }
 
 /// One step of a program: a store of `lines` lines from `buf` into DRAM
-/// line `first` (`store`), a read of them into `buf`, or a flush.
+/// line `first` (`store`), a read of them into `buf`, the same by bytes
+/// (DRAM byte offset, bytes), or a flush.
 #[derive(Clone, Copy)]
 enum Step {
     Store(u64, u64),
     Read(u64, u64),
+    StoreBytes(u64, u64),
+    ReadBytes(u64, u64),
     Flush,
 }
 
@@ -65,6 +68,8 @@ fn run_on(b: Built, steps: &[Step]) -> Stats {
             let (src, dst, bytes) = match s {
                 Step::Store(first, n) => (buf, hbm + first * LINE, n * LINE),
                 Step::Read(first, n) => (hbm + first * LINE, buf, n * LINE),
+                Step::StoreBytes(at, n) => (buf, hbm + at, n),
+                Step::ReadBytes(at, n) => (hbm + at, buf, n),
                 Step::Flush => {
                     ctx.cache_flush().await;
                     continue;
@@ -271,4 +276,76 @@ fn a_read_miss_fills_the_slice_and_reads_it_out_in_the_same_time() {
     assert_eq!(bytes(&s, "root.l2.b0.wport"), LINE);
     assert_eq!(bytes(&s, "root.l2.b0.port"), 2 * LINE);
     assert_eq!(s.caches[0].counts.read_hits, 1);
+}
+
+/// [`built`] with sectors of 32 B.
+fn sectored() -> Built {
+    built_with("set:\n  - \"root.l2.cache.sector_bytes=32\"\n")
+}
+
+#[test]
+fn with_sectors_a_half_line_read_then_the_other_half_reads_the_dram_twice() {
+    // 32 B sectors: the first half of line 0 misses and reads its 4
+    // sectors; the second half is a sector miss on the resident line (the
+    // other 4 sectors, no eviction); a read of the whole line then hits.
+    let s = run_on(
+        sectored(),
+        &[
+            Step::ReadBytes(0, 128),
+            Step::ReadBytes(128, 128),
+            Step::Read(0, 1),
+        ],
+    );
+    let c = &s.caches[0];
+    assert_eq!(c.sector_bytes, 32);
+    let k = c.counts;
+    assert_eq!((k.read_misses, k.sector_misses, k.read_hits), (2, 1, 1));
+    assert_eq!((k.allocs, k.clean_evictions, k.peak_lines), (1, 0, 1));
+    assert_eq!(k.fill_bytes, LINE);
+    assert_eq!(bytes(&s, "root.hbm.b0.port"), 2 * 128);
+    // The slice: two fills of 128 B, two read-outs of 128 B, one hit of a
+    // line.
+    assert_eq!(bytes(&s, "root.l2.b0.port"), 4 * 128 + LINE);
+}
+
+#[test]
+fn without_sectors_the_other_half_of_a_line_hits() {
+    // The model without the key: the first half fills the whole line, the
+    // second half hits; the channel carries the first half only.
+    let s = run(&[Step::ReadBytes(0, 128), Step::ReadBytes(128, 128)]);
+    let c = &s.caches[0];
+    assert_eq!(c.sector_bytes, LINE);
+    let k = c.counts;
+    assert_eq!((k.read_misses, k.sector_misses, k.read_hits), (1, 0, 1));
+    assert_eq!(k.fill_bytes, LINE);
+    assert_eq!(bytes(&s, "root.hbm.b0.port"), 128);
+}
+
+#[test]
+fn with_sectors_a_read_covers_whole_sectors() {
+    // 40 B at offset 16 touch sectors 0 and 1: the channel carries 64 B.
+    let s = run_on(sectored(), &[Step::ReadBytes(16, 40)]);
+    assert_eq!(bytes(&s, "root.hbm.b0.port"), 64);
+    assert_eq!(s.caches[0].counts.fill_bytes, 64);
+}
+
+#[test]
+fn with_sectors_a_write_back_carries_the_dirty_sectors_only() {
+    // A store of 64 B into line 0 (2 dirty sectors), then 16 lines read
+    // into the slice of 16: line 0 is the least recently used and its
+    // write-back carries 64 B. A read of line 0's unwritten sectors after a
+    // store is a sector miss of the other 6 sectors.
+    let s = run_on(
+        sectored(),
+        &[Step::StoreBytes(0, 64), Step::Read(1, 16), Step::Read(0, 1)],
+    );
+    let k = s.caches[0].counts;
+    assert_eq!((k.dirty_evictions, k.writeback_bytes), (1, 64));
+    // DRAM: 16 lines read, the write-back, line 0 read again in full (it
+    // was evicted).
+    assert_eq!(bytes(&s, "root.hbm.b0.port"), 16 * LINE + 64 + LINE);
+    let s = run_on(sectored(), &[Step::StoreBytes(0, 64), Step::Read(0, 1)]);
+    let k = s.caches[0].counts;
+    assert_eq!((k.write_allocs, k.sector_misses, k.read_misses), (1, 1, 1));
+    assert_eq!(bytes(&s, "root.hbm.b0.port"), LINE - 64);
 }

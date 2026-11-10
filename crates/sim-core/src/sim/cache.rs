@@ -22,8 +22,19 @@
 //! over the device's fabric (the route halves of the cache owner's DMA
 //! engine). A program's `cache_flush` empties every cache with no traffic.
 //!
-//! Not modeled: sectors (32 B: a miss fills the whole line);
-//! set associativity and the slice hash; hit-under-miss (a read that hits
+//! Sectors (`sector_bytes: S`, 2026-11-08): a line keeps a valid and a
+//! dirty bit per sector of S bytes. A read miss allocates the line (the
+//! eviction as without sectors) and reads only the sectors the chunk
+//! touches: the channel's port and the fill carry those sectors' bytes.
+//! A read of a resident line whose touched sectors are not all valid is a
+//! sector miss: it reads the missing sectors from the channel, marks them
+//! valid and evicts nothing. A store marks its sectors valid and dirty
+//! (no fetch, also for a part of a sector); a dirty victim's write-back
+//! carries its dirty sectors only. Without the key a line is one sector
+//! and the channel's port carries the chunk's bytes on a miss (the model
+//! before sectors, kept bit for bit).
+//!
+//! Not modeled: set associativity and the slice hash; hit-under-miss (a read that hits
 //! a line still being filled reads the slice at once); replacement other
 //! than LRU; the write-back buffer (a write-back is a chunk of the
 //! evicting task, after the chunk that evicts); the bookkeeping order is
@@ -44,6 +55,9 @@ pub(crate) struct CacheConfig {
     /// The caching memory's name (`<node>.<memory>`).
     pub name: String,
     pub line: u64,
+    /// Sector bytes (`sector_bytes`), a power of two dividing the line;
+    /// `None`: one sector per line, a miss charges the chunk's bytes.
+    pub sector: Option<u64>,
     /// The slices (the caching memory's banks) and the cached DRAM's
     /// channels (its banks), as memory block indices in bank order.
     pub slices: Vec<usize>,
@@ -52,11 +66,20 @@ pub(crate) struct CacheConfig {
     pub capacity: u64,
 }
 
-/// One slice: resident lines by line number (LRU stamp, dirty) and the
-/// LRU order (stamp -> line).
+/// One resident line: its LRU stamp and its valid and dirty sectors (bit
+/// i: sector i of the line).
+#[derive(Debug, Clone, Copy)]
+struct Line {
+    stamp: u64,
+    valid: u64,
+    dirty: u64,
+}
+
+/// One slice: resident lines by line number and the LRU order (stamp ->
+/// line).
 #[derive(Debug, Default, Clone)]
 struct Slice {
-    lines: HashMap<u64, (u64, bool)>,
+    lines: HashMap<u64, Line>,
     lru: BTreeMap<u64, u64>,
 }
 
@@ -65,12 +88,16 @@ struct Slice {
 pub struct CacheCounts {
     pub read_hits: u64,
     pub read_misses: u64,
+    /// Reads of a resident line with touched sectors not valid (each also
+    /// counts as a read miss); 0 without sectors.
+    pub sector_misses: u64,
     pub write_hits: u64,
     /// Writes to a line that was not resident (allocated dirty).
     pub write_allocs: u64,
     /// Lines made resident (read misses and write allocations).
     pub allocs: u64,
-    /// Bytes filled into the slices by read misses (a line each).
+    /// Bytes filled into the slices by read misses (a line each, or the
+    /// missing sectors' bytes with sectors).
     pub fill_bytes: u64,
     pub clean_evictions: u64,
     pub dirty_evictions: u64,
@@ -92,6 +119,8 @@ pub struct CacheFlush {
 pub struct CacheStats {
     pub name: String,
     pub line_bytes: u64,
+    /// Sector bytes (the line bytes without sectors).
+    pub sector_bytes: u64,
     pub slices: usize,
     pub lines_per_slice: u64,
     /// Totals over the run.
@@ -100,12 +129,15 @@ pub struct CacheStats {
     pub flushes: Vec<CacheFlush>,
 }
 
-/// What one access did: the slice (index into the slices) and an evicted
-/// line (line number, dirty).
+/// What one access did: whether every touched sector was valid, the slice
+/// (index into the slices), the bytes read from the channel on a read miss
+/// (the missing sectors; the line without sectors) and an evicted line
+/// (line number, its dirty bytes, 0 for a clean one).
 pub(crate) struct Access {
     pub hit: bool,
     pub slice: usize,
-    pub victim: Option<(u64, bool)>,
+    pub fetch: u64,
+    pub victim: Option<(u64, u64)>,
 }
 
 /// A cache's state.
@@ -132,57 +164,121 @@ impl Cache {
         }
     }
 
-    /// An access to line `line` of channel `channel` (index into the
-    /// channels); `write` marks the line dirty.
-    pub fn access(&mut self, line: u64, channel: usize, write: bool) -> Access {
+    /// Bytes of one sector (the line without sectors).
+    pub fn sector_bytes(&self) -> u64 {
+        self.cfg.sector.unwrap_or(self.cfg.line)
+    }
+
+    /// The sectors (bit i: sector i) of the `n` bytes at `offset` in a
+    /// line; every sector without sectors.
+    fn mask(&self, offset: u64, n: u64) -> u64 {
+        let sb = self.sector_bytes();
+        let (first, last) = (offset / sb, (offset + n.max(1) - 1) / sb);
+        let bits = last - first + 1;
+        let m = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1 << bits) - 1
+        };
+        m << first
+    }
+
+    /// An access of `n` bytes at byte `offset` of line `line` of channel
+    /// `channel` (index into the channels); `write` makes the touched
+    /// sectors valid and dirty.
+    pub fn access(
+        &mut self,
+        line: u64,
+        offset: u64,
+        n: u64,
+        channel: usize,
+        write: bool,
+    ) -> Access {
         let si = channel % self.slices.len();
+        let sb = self.sector_bytes();
+        let mask = self.mask(offset, n);
         self.stamp += 1;
         let stamp = self.stamp;
         let s = &mut self.slices[si];
         if let Some(e) = s.lines.get_mut(&line) {
-            s.lru.remove(&e.0);
-            e.0 = stamp;
-            e.1 |= write;
+            s.lru.remove(&e.stamp);
+            e.stamp = stamp;
             s.lru.insert(stamp, line);
             if write {
+                e.valid |= mask;
+                e.dirty |= mask;
                 self.counts.write_hits += 1;
-            } else {
-                self.counts.read_hits += 1;
+                return Access {
+                    hit: true,
+                    slice: si,
+                    fetch: 0,
+                    victim: None,
+                };
             }
+            let missing = mask & !e.valid;
+            if missing == 0 {
+                self.counts.read_hits += 1;
+                return Access {
+                    hit: true,
+                    slice: si,
+                    fetch: 0,
+                    victim: None,
+                };
+            }
+            // A sector miss: the missing sectors from the channel, no
+            // eviction.
+            e.valid |= missing;
+            let fetch = missing.count_ones() as u64 * sb;
+            self.counts.read_misses += 1;
+            self.counts.sector_misses += 1;
+            self.counts.fill_bytes += fetch;
             return Access {
-                hit: true,
+                hit: false,
                 slice: si,
+                fetch,
                 victim: None,
             };
         }
-        if write {
+        let fetch = if write {
             self.counts.write_allocs += 1;
+            0
         } else {
+            let f = mask.count_ones() as u64 * sb;
             self.counts.read_misses += 1;
-            self.counts.fill_bytes += self.cfg.line;
-        }
+            self.counts.fill_bytes += f;
+            f
+        };
         self.counts.allocs += 1;
         let mut victim = None;
         if s.lines.len() as u64 >= self.cfg.capacity {
             let (&old, &vline) = s.lru.iter().next().expect("a full slice has lines");
             s.lru.remove(&old);
-            let (_, dirty) = s.lines.remove(&vline).expect("resident");
+            let v = s.lines.remove(&vline).expect("resident");
             self.resident -= 1;
-            if dirty {
+            let dirty = v.dirty.count_ones() as u64 * sb;
+            if dirty > 0 {
                 self.counts.dirty_evictions += 1;
-                self.counts.writeback_bytes += self.cfg.line;
+                self.counts.writeback_bytes += dirty;
             } else {
                 self.counts.clean_evictions += 1;
             }
             victim = Some((vline, dirty));
         }
-        s.lines.insert(line, (stamp, write));
+        s.lines.insert(
+            line,
+            Line {
+                stamp,
+                valid: mask,
+                dirty: if write { mask } else { 0 },
+            },
+        );
         s.lru.insert(stamp, line);
         self.resident += 1;
         self.counts.peak_lines = self.counts.peak_lines.max(self.resident);
         Access {
             hit: false,
             slice: si,
+            fetch,
             victim,
         }
     }
@@ -205,6 +301,7 @@ impl Cache {
         CacheStats {
             name: self.cfg.name.clone(),
             line_bytes: self.cfg.line,
+            sector_bytes: self.sector_bytes(),
             slices: self.cfg.slices.len(),
             lines_per_slice: self.cfg.capacity,
             counts: self.counts,
@@ -356,7 +453,7 @@ impl super::Sim {
             let mut wbs = Vec::new();
             if let Some((ci, ch)) = self.cached(sa) {
                 let line = self.caches[ci].cfg.line;
-                let a = self.caches[ci].access(sa / line, ch, false);
+                let a = self.caches[ci].access(sa / line, sa % line, n, ch, false);
                 if a.hit {
                     let sb = self.caches[ci].cfg.slices[a.slice];
                     if let Some(h) = self.routes.read(pe, sb) {
@@ -375,13 +472,21 @@ impl super::Sim {
                 }
                 if !a.hit {
                     let sb = self.caches[ci].cfg.slices[a.slice];
-                    t.read = self.miss_read(pe, &t.read, sa, sb, line);
+                    // Without sectors the channel carries the chunk's bytes
+                    // (amount 0) and the fill the line; with sectors both
+                    // carry the missing sectors.
+                    let chan = if self.caches[ci].cfg.sector.is_some() {
+                        a.fetch
+                    } else {
+                        0
+                    };
+                    t.read = self.miss_read(pe, &t.read, sa, sb, a.fetch, chan);
                 }
                 wbs.extend(self.writeback(ci, a.slice, a.victim, t.beat, c.rate));
             }
             if let Some((ci, ch)) = self.cached(da) {
                 let line = self.caches[ci].cfg.line;
-                let a = self.caches[ci].access(da / line, ch, true);
+                let a = self.caches[ci].access(da / line, da % line, n, ch, true);
                 let sb = self.caches[ci].cfg.slices[a.slice];
                 if let Some(h) = self.routes.write(pe, sb) {
                     t.write = Rc::clone(h);
@@ -397,29 +502,32 @@ impl super::Sim {
     }
 
     /// The read half of a read miss at `addr` on engine `pe`: the channel's
-    /// read half `channel` with, after the channel's port, the fill of the
-    /// `line` bytes into slice block `slice` (its write port) and the
-    /// read-out of the chunk's bytes (its read port). The channel port's
-    /// latency to the route moves to the read-out, so the path keeps its
-    /// latency.
+    /// read half `channel` with, after the channel's port, the fill of
+    /// `fill` bytes into slice block `slice` (its write port) and the
+    /// read-out of the chunk's bytes (its read port). The channel's port
+    /// carries `chan` bytes (0: the chunk's). The channel port's latency to
+    /// the route moves to the read-out, so the path keeps its latency.
     fn miss_read(
         &mut self,
         pe: PeId,
         channel: &Rc<Half>,
         addr: u64,
         slice: usize,
-        line: u64,
+        fill: u64,
+        chan: u64,
     ) -> Rc<Half> {
         let (cb, _) = self.routes.locate(addr).expect("a cached address");
-        if let Some(h) = self.miss_reads.get(&(pe, cb, slice)) {
+        let key = (pe, cb, slice, fill, chan);
+        if let Some(h) = self.miss_reads.get(&key) {
             return Rc::clone(h);
         }
         let m = &self.memories[slice];
         let mut hops: Vec<PathHop> = channel.hops.to_vec();
         let lead = std::mem::take(&mut hops[0].latency);
+        hops[0].amount = chan;
         let fill = PathHop {
             resource: m.port_for(Dir::Write),
-            amount: line,
+            amount: fill,
             dir: Dir::Write,
             latency: 0,
             pool: None,
@@ -436,24 +544,26 @@ impl super::Sim {
             hops: hops.into(),
             ..(**channel).clone()
         });
-        self.miss_reads.insert((pe, cb, slice), Rc::clone(&h));
+        self.miss_reads.insert(key, Rc::clone(&h));
         h
     }
 
-    /// The write-back chunk of a dirty `victim` (line, dirty) of slice
-    /// `slice` of cache `ci`: one line from the slice to the victim's
-    /// channel over the route halves of the cache's write-back engine.
+    /// The write-back chunk of a dirty `victim` (line, dirty bytes) of
+    /// slice `slice` of cache `ci`: its dirty bytes (the line without
+    /// sectors) from the slice to the victim's channel over the route
+    /// halves of the cache's write-back engine.
     fn writeback(
         &self,
         ci: usize,
         slice: usize,
-        victim: Option<(u64, bool)>,
+        victim: Option<(u64, u64)>,
         beat: u64,
         rate: crate::time::Ratio,
     ) -> Option<Chunk> {
-        let (vline, true) = victim? else {
+        let (vline, dirty) = victim?;
+        if dirty == 0 {
             return None;
-        };
+        }
         let cfg = &self.caches[ci].cfg;
         let (cb, _) = self
             .routes
@@ -471,13 +581,13 @@ impl super::Sim {
         Some(Chunk {
             demand: Vec::new(),
             routes: [
-                route_use(read, cfg.line, Dir::Read),
-                route_use(write, cfg.line, Dir::Write),
+                route_use(read, dirty, Dir::Read),
+                route_use(write, dirty, Dir::Write),
             ],
             transfer: Some(TransferChunk {
                 read: Rc::clone(read),
                 write: Rc::clone(write),
-                bytes: cfg.line,
+                bytes: dirty,
                 beat,
                 runs: None,
             }),

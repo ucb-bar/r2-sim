@@ -396,7 +396,7 @@ pub struct Sim {
     cache_wb: Vec<PeId>,
     /// The read halves of a read miss, by (engine, channel block, slice
     /// block): the channel's read half with the slice's fill and read-out.
-    miss_reads: HashMap<(PeId, usize, usize), Rc<crate::profile::Half>>,
+    miss_reads: HashMap<(PeId, usize, usize, u64, u64), Rc<crate::profile::Half>>,
     /// The hops of the transfer chunk being reserved (kept across chunks).
     hop_buf: Vec<PathHop>,
 
@@ -1326,11 +1326,13 @@ impl Sim {
     }
 
     /// Makes the blocks `slices` a cache of the DRAM blocks `channels`
-    /// with lines of `line` bytes (the `cache` module).
+    /// with lines of `line` bytes and sectors of `sector` bytes (`None`:
+    /// one per line; the `cache` module).
     pub(crate) fn add_cache(
         &mut self,
         name: String,
         line: u64,
+        sector: Option<u64>,
         slices: Vec<usize>,
         channels: Vec<usize>,
     ) {
@@ -1338,6 +1340,7 @@ impl Sim {
         self.caches.push(cache::Cache::new(cache::CacheConfig {
             name,
             line,
+            sector,
             slices,
             channels,
             capacity: size / line,

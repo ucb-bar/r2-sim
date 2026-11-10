@@ -132,13 +132,13 @@ device:
     # set so that one 128 B read by an SM's engine from its own die's L2
     # costs 364 cycles from issue to completion (the rest is the engine,
     # the SM and GPC links both ways and the completion). Each caches its
-    # die's HBM in 256 B lines.
+    # die's HBM in 256 B lines with valid and dirty bits per 32 B sector.
     - {name: l2, type: scratch, addr: [[0x100000000, 0x103F00000]], banks: 128,
        bw_bytes: 88, wr_bytes: 44, beat_bytes: 32, latency: 248, slave: $this.d0_l2bus,
-       cache: {of: $this.hbm, line_bytes: 256}}
+       cache: {of: $this.hbm, line_bytes: 256, sector_bytes: 32}}
     - {name: l2_1, type: scratch, addr: [[0x103F00000, 0x107E00000]], banks: 128,
        bw_bytes: 88, wr_bytes: 44, beat_bytes: 32, latency: 248, slave: $this.d1_l2bus,
-       cache: {of: $this.hbm_1, line_bytes: 256}}
+       cache: {of: $this.hbm_1, line_bytes: 256, sector_bytes: 32}}
     # HBM3e of die 0 (`hbm`) and die 1 (`hbm_1`): 128 channels of 744 MiB
     # at 16.8 B/cycle in 32 B beats; read and write share a channel. Latency
     # 430: a miss costs the channel's latency where a hit costs the slice's;

@@ -93,7 +93,8 @@
 //!   `beat_bytes` and `block_bytes` are per bank, and `bank: {b<i>:
 //!   {...}}` overrides them for one bank (an override PATH
 //!   `<mem>.b<i>.<key>` or `<mem>.b*.<key>` writes there).
-//! * a scratch memory: `cache: {of: <dram memory>, line_bytes: L}` (an
+//! * a scratch memory: `cache: {of: <dram memory>, line_bytes: L,
+//!   sector_bytes: S}` (S optional: valid and dirty bits per sector) (an
 //!   experiment, `sim::cache`): its banks (slices) cache that DRAM; DRAM
 //!   bank (channel) c is cached by slice c mod slices, in lines of L
 //!   bytes (default 256), each slice holding its bank's bytes / L lines.
@@ -678,6 +679,9 @@ struct CacheKeySec {
     of: String,
     /// Line size in bytes (default 256), a power of two.
     line_bytes: Option<u64>,
+    /// Sector size in bytes, a power of two dividing the line into at most
+    /// 64 sectors (default: none, one sector per line).
+    sector_bytes: Option<u64>,
 }
 
 /// The keys of one bank that can differ from the memory's.
@@ -1137,7 +1141,7 @@ struct Builder {
     buses: HashMap<String, BusId>,
     mems: Vec<PendingMem>,
     /// `cache` keys: (caching memory, cached DRAM, line bytes).
-    cache_keys: Vec<(String, String, u64)>,
+    cache_keys: Vec<(String, String, u64, Option<u64>)>,
     caches: Vec<PendingCache>,
     /// Sync ranges for the layout, in node order.
     syncs: Vec<MemInfo>,
@@ -1351,7 +1355,7 @@ impl Builder {
             });
             self.built.sim.add_memory(block);
         }
-        for (name, of, line) in std::mem::take(&mut self.cache_keys) {
+        for (name, of, line, sector) in std::mem::take(&mut self.cache_keys) {
             // The blocks of a memory: the memory, or its banks in order.
             let blocks_of = |m: &str| -> Vec<usize> {
                 let mut v: Vec<(u64, usize)> = self
@@ -1391,7 +1395,9 @@ impl Builder {
                     "{name}: its banks are not equal multiples of line_bytes"
                 ));
             }
-            self.built.sim.add_cache(name, line, slices, channels);
+            self.built
+                .sim
+                .add_cache(name, line, sector, slices, channels);
         }
         let blocks = self.built.layout.memories.len();
         for (l, c) in cache_links {
@@ -1807,8 +1813,20 @@ impl Builder {
                         "{name}: cache line_bytes {line} is not a power of two"
                     ));
                 }
-                self.cache_keys
-                    .push((name.clone(), resolve(&c.of, path, ppath)?, line));
+                if let Some(sb) = c.sector_bytes {
+                    if !sb.is_power_of_two() || sb > line || line / sb > 64 {
+                        return err(format!(
+                            "{name}: cache sector_bytes {sb} is not a power of two \
+                             dividing line_bytes {line} into at most 64 sectors"
+                        ));
+                    }
+                }
+                self.cache_keys.push((
+                    name.clone(),
+                    resolve(&c.of, path, ppath)?,
+                    line,
+                    c.sector_bytes,
+                ));
             }
             if m.kind == "sync" {
                 if banked || m.wr_bytes.is_some() || m.block_bytes.is_some() {

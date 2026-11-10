@@ -91,10 +91,11 @@ device:
     # scale with the L2 clock (the hit costs 307.5 SM cycles with SM 1.588 /
     # L2 2.068 GHz and 354.0 with 2.614 / 2.286).
     # Experiment (2026-10-15, sim-core sim::cache): the L2 caches the GDDR7,
-    # 256 B lines (the channel stripe), slice c fronts channel c.
+    # 256 B lines (the channel stripe), slice c fronts channel c; valid and
+    # dirty bits per 32 B sector (the card's L2 sector, 2026-11-08).
     - {name: l2, type: scratch, addr: [[0x100000000, 0x108000000]], banks: 64,
        bw_bytes: 64, wr_bytes: 32, beat_bytes: 32, clock: 7/8, latency: 142, slave: $this.l2bus,
-       cache: {of: $this.hbm, line_bytes: 256}}
+       cache: {of: $this.hbm, line_bytes: 256, sector_bytes: 32}}
     # GDDR7: 96 GiB over 16 devices of 32 bits, each four independent 8-bit
     # channels: 64 channels of 2 B per DRAM cycle (NCU's peak: 128 B per
     # DRAM cycle, 1,709 GB/s) on the DRAM clock, 51/10 of the SM clock
