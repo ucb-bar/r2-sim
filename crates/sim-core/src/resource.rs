@@ -830,6 +830,11 @@ pub struct Resources {
     narrow_from: Vec<Cycle>,
     /// The in-flight pools (r2sim spec Section 5.6, Rule S5.11).
     pools: Vec<Pool>,
+    /// The pruning horizon: calendars may drop what ends before it, and
+    /// no reservation starts before it ([`Resources::set_horizon`]).
+    horizon: Cycle,
+    /// Reservations asked to start before the horizon (an error).
+    early: u64,
 }
 
 /// One hop of a transfer chunk, in route order.
@@ -934,6 +939,8 @@ impl Resources {
             narrow_plan: Vec::new(),
             narrow_from: Vec::new(),
             pools: Vec::new(),
+            horizon: 0,
+            early: 0,
         }
     }
 
@@ -1042,6 +1049,11 @@ impl Resources {
     /// the same resource with the same utilization are summed. Returns
     /// `None` for an empty demand vector.
     pub fn reserve(&mut self, demand: &[Demand], earliest: Cycle) -> Option<Grant> {
+        self.check_horizon(earliest);
+        for d in demand {
+            let h = self.horizon;
+            self.flow_mut(d.resource).prune(h);
+        }
         let mut merged = std::mem::take(&mut self.merged);
         let mut merged_dir = std::mem::take(&mut self.merged_dir);
         let mut own = std::mem::take(&mut self.own);
@@ -1534,6 +1546,17 @@ impl Resources {
         if hops.is_empty() {
             return None;
         }
+        self.check_horizon(earliest);
+        let h = self.horizon;
+        for hop in hops {
+            self.flow_mut(hop.resource).prune(h);
+            if let Some(m) = hop.pool {
+                self.pools[m.pool as usize].prune(h);
+            }
+        }
+        if let Some(m) = admit.tail {
+            self.pools[m.pool as usize].prune(h);
+        }
         let mut plan = std::mem::take(&mut self.plan);
         let pooled = !message && (admit.tail.is_some() || hops.iter().any(|h| h.pool.is_some()));
         let mut e = earliest;
@@ -1693,15 +1716,39 @@ impl Resources {
         retry
     }
 
-    /// Drops calendar intervals that end at or before `now`.
-    pub fn prune(&mut self, now: Cycle) {
+    /// Sets the pruning horizon to `t` (it never moves back): the caller
+    /// guarantees that no later reservation starts before it. Each
+    /// reservation prunes the calendars it uses below the horizon;
+    /// [`Resources::prune`] prunes all of them.
+    pub fn set_horizon(&mut self, t: Cycle) {
+        self.horizon = self.horizon.max(t);
+    }
+
+    /// Drops calendar intervals that end before the horizon. Exact: every
+    /// query of a reservation is at or after its earliest start, which is
+    /// at or after the horizon ([`Resources::early`]).
+    pub fn prune(&mut self) {
+        let h = self.horizon;
         for r in &mut self.res {
             if let ResourceState::Flow(f) = &mut r.state {
-                f.prune(now);
+                f.prune(h);
             }
         }
         for p in &mut self.pools {
-            p.prune(now);
+            p.prune(h);
+        }
+    }
+
+    /// Reservations that were asked to start before the horizon: each one
+    /// may have seen pruned intervals as free. Not 0 is an error of the
+    /// caller's horizon.
+    pub fn early(&self) -> u64 {
+        self.early
+    }
+
+    fn check_horizon(&mut self, earliest: Cycle) {
+        if earliest < self.horizon {
+            self.early += 1;
         }
     }
 

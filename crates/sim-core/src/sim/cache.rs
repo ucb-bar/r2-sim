@@ -44,7 +44,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use crate::profile::{Args, Chunk, Descriptor, Half, PeId, Profile, Run, Runs, TransferChunk};
+use crate::profile::{
+    Args, Chunk, Descriptor, Half, PeId, Profile, Run, RunList, Runs, TransferChunk,
+};
 use crate::resource::{Dir, PathHop};
 use crate::time::Cycle;
 use crate::tracer::RouteUse;
@@ -350,12 +352,6 @@ impl super::Sim {
         }
     }
 
-    /// The cache and channel index of address `a`, if it is in a cached
-    /// DRAM.
-    fn cached(&self, a: u64) -> Option<(usize, usize)> {
-        self.routes.locate(a).and_then(|(b, _)| self.cache_of[b])
-    }
-
     /// The cache bookkeeping of DMA `desc` on engine `pe` (module doc):
     /// redirects the chunks of `prof` that hit or write a cached line to
     /// its slice, and adds a write-back chunk after each chunk that evicts
@@ -380,7 +376,8 @@ impl super::Sim {
         // Each piece keeps its source and destination address.
         let mut pieces: Vec<(Chunk, u64, u64)> = Vec::with_capacity(prof.chunks.len());
         let mut at = 0u64;
-        let line_of = |a: u64| self.cached(a).map(|(ci, _)| self.caches[ci].cfg.line);
+        // A chunk's side is in one block: its cache and channel, if cached.
+        let line_of = |b: usize| self.cache_of[b].map(|(ci, _)| self.caches[ci].cfg.line);
         // The bytes from `a` to the end of its line (no limit uncached).
         let to_line = |a: u64, l: Option<u64>| l.map_or(u64::MAX, |l| l - a % l);
         for c in std::mem::take(&mut prof.chunks) {
@@ -388,9 +385,9 @@ impl super::Sim {
                 pieces.push((c, src.0 + at, dst.0 + at));
                 continue;
             };
+            let (ls, ld) = (line_of(t.blocks.0), line_of(t.blocks.1));
             if let Some(runs) = &t.runs {
                 let first = runs.list[0];
-                let (ls, ld) = (line_of(first.src), line_of(first.dst));
                 if ls.is_none() && ld.is_none() {
                     pieces.push((c, first.src, first.dst));
                     continue;
@@ -404,11 +401,11 @@ impl super::Sim {
                         let pt = p.transfer.as_mut().expect("a transfer");
                         pt.bytes = k;
                         pt.runs = Some(Runs {
-                            list: Rc::from([Run {
+                            list: RunList::One(Run {
                                 src: sa,
                                 dst: da,
                                 bytes: k,
-                            }]),
+                            }),
                             src_contiguous: false,
                             dst_contiguous: false,
                             min_cycles: 1,
@@ -424,7 +421,6 @@ impl super::Sim {
             }
             let (n, start) = (t.bytes, at);
             at += n;
-            let (ls, ld) = (line_of(src.0 + start), line_of(dst.0 + start));
             if ls.is_none() && ld.is_none() {
                 pieces.push((c, src.0 + start, dst.0 + start));
                 continue;
@@ -450,8 +446,9 @@ impl super::Sim {
                 continue;
             };
             let n = t.bytes;
+            let (sblock, dblock) = t.blocks;
             let mut wbs = Vec::new();
-            if let Some((ci, ch)) = self.cached(sa) {
+            if let Some((ci, ch)) = self.cache_of[sblock] {
                 let line = self.caches[ci].cfg.line;
                 let a = self.caches[ci].access(sa / line, sa % line, n, ch, false);
                 if a.hit {
@@ -480,11 +477,11 @@ impl super::Sim {
                     } else {
                         0
                     };
-                    t.read = self.miss_read(pe, &t.read, sa, sb, a.fetch, chan);
+                    t.read = self.miss_read(pe, &t.read, sblock, sb, a.fetch, chan);
                 }
                 wbs.extend(self.writeback(ci, a.slice, a.victim, t.beat, c.rate));
             }
-            if let Some((ci, ch)) = self.cached(da) {
+            if let Some((ci, ch)) = self.cache_of[dblock] {
                 let line = self.caches[ci].cfg.line;
                 let a = self.caches[ci].access(da / line, da % line, n, ch, true);
                 let sb = self.caches[ci].cfg.slices[a.slice];
@@ -501,7 +498,7 @@ impl super::Sim {
         Ok(())
     }
 
-    /// The read half of a read miss at `addr` on engine `pe`: the channel's
+    /// The read half of a read miss on channel block `cb` by engine `pe`: the channel's
     /// read half `channel` with, after the channel's port, the fill of
     /// `fill` bytes into slice block `slice` (its write port) and the
     /// read-out of the chunk's bytes (its read port). The channel's port
@@ -511,12 +508,11 @@ impl super::Sim {
         &mut self,
         pe: PeId,
         channel: &Rc<Half>,
-        addr: u64,
+        cb: usize,
         slice: usize,
         fill: u64,
         chan: u64,
     ) -> Rc<Half> {
-        let (cb, _) = self.routes.locate(addr).expect("a cached address");
         let key = (pe, cb, slice, fill, chan);
         if let Some(h) = self.miss_reads.get(&key) {
             return Rc::clone(h);
@@ -590,6 +586,7 @@ impl super::Sim {
                 bytes: dirty,
                 beat,
                 runs: None,
+                blocks: (cfg.slices[slice], cb),
             }),
             rate,
             latency: 0,

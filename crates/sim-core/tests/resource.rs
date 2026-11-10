@@ -659,3 +659,79 @@ fn a_contiguous_side_charges_the_chunk_as_one_run() {
     // the write hop the 576 B as one run from the first row (9 beats).
     assert_eq!(run_windows(&runs(4, 144, 256, 144), false, true), (12, 9));
 }
+
+#[test]
+fn pruning_below_the_horizon_keeps_every_grant() {
+    // The same reservations on two planes: one prunes below a horizon 30
+    // cycles before now (each reservation prunes what it uses, and every
+    // calendar is pruned every 5 steps); the other never prunes. Some
+    // reservations start before now, none before the horizon. Every grant
+    // and every statistic is the same.
+    let make = || {
+        let mut r = Resources::new();
+        let a = data(&mut r, "a", 64, 32);
+        let b = data(&mut r, "b", 32, 32);
+        let c = r.add_flow("c", Kind::Bandwidth, Ratio::new(7, 4));
+        r.set_beat(c, 1);
+        let w = r.add_flow("w", Kind::VectorOps, Ratio::int(16));
+        (r, [a, b, c, w])
+    };
+    let (mut pruned, ids) = make();
+    let (mut kept, _) = make();
+    let mut x: u64 = 12345;
+    let mut next = |m: u64| {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (x >> 33) % m
+    };
+    let mut now = 0;
+    for step in 0..3000 {
+        now += next(4);
+        let earliest = (now + next(20)).saturating_sub(next(30));
+        pruned.set_horizon(now.saturating_sub(30));
+        if step % 5 == 0 {
+            pruned.prune();
+        }
+        let (g1, g2) = if next(3) == 0 {
+            let d = [
+                Demand::work(ids[3], 1 + next(200)),
+                Demand::read(ids[2], 1 + next(40)),
+            ];
+            (
+                reserve(&mut pruned, &d, earliest),
+                reserve(&mut kept, &d, earliest),
+            )
+        } else {
+            let bytes = 1 + next(512);
+            let hops = [
+                hop(ids[0], bytes, next(5)),
+                hop(ids[1], bytes, next(5)),
+                hop(ids[2], bytes, 0),
+            ];
+            (
+                pruned.reserve_path(&hops, 32, earliest).unwrap(),
+                kept.reserve_path(&hops, 32, earliest).unwrap(),
+            )
+        };
+        assert_eq!(g1, g2, "step {step}");
+    }
+    assert_eq!(pruned.early(), 0);
+    assert_eq!(pruned.stats(), kept.stats());
+}
+
+#[test]
+fn a_reservation_before_the_horizon_is_counted() {
+    let mut r = Resources::new();
+    let f = r.add_flow("f", Kind::Bandwidth, Ratio::int(64));
+    r.set_horizon(100);
+    reserve(&mut r, &[Demand::read(f, 64)], 100);
+    assert_eq!(r.early(), 0);
+    reserve(&mut r, &[Demand::read(f, 64)], 99);
+    r.reserve_path(&[hop(f, 64, 0)], 64, 50).unwrap();
+    assert_eq!(r.early(), 2);
+    // The horizon never moves back.
+    r.set_horizon(10);
+    reserve(&mut r, &[Demand::read(f, 64)], 50);
+    assert_eq!(r.early(), 3);
+}

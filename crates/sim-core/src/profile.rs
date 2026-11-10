@@ -544,6 +544,10 @@ pub struct TransferChunk {
     /// of a strided side charges the beats that each run touches there.
     /// `None`: one run, charged by its bytes.
     pub runs: Option<Runs>,
+    /// The memory blocks of the chunk's source and destination bytes
+    /// (each side of a chunk is in one block), as built: the halves are
+    /// theirs until the cache moves a side to a slice.
+    pub blocks: (usize, usize),
 }
 
 /// The runs of a chunk of a 2D copy, and which side is contiguous (its
@@ -551,13 +555,50 @@ pub struct TransferChunk {
 /// chunk as one run from the first run's address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Runs {
-    pub list: Rc<[Run]>,
+    pub list: RunList,
     pub src_contiguous: bool,
     pub dst_contiguous: bool,
     /// The engine starts `runs_per_cycle` runs per cycle: the chunk lasts
     /// at least `ceil(runs / runs_per_cycle)` cycles, and the next chunk
     /// issues no earlier.
     pub min_cycles: u64,
+}
+
+/// The runs of a [`Runs`]: one run inline (a piece of a cached 2D copy
+/// needs no allocation) or several, shared between the chunk's copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunList {
+    One(Run),
+    Many(Rc<[Run]>),
+}
+
+impl std::ops::Deref for RunList {
+    type Target = [Run];
+
+    fn deref(&self) -> &[Run] {
+        match self {
+            RunList::One(r) => std::slice::from_ref(r),
+            RunList::Many(l) => l,
+        }
+    }
+}
+
+impl From<Vec<Run>> for RunList {
+    fn from(v: Vec<Run>) -> Self {
+        match v[..] {
+            [r] => RunList::One(r),
+            _ => RunList::Many(v.into()),
+        }
+    }
+}
+
+impl From<&[Run]> for RunList {
+    fn from(v: &[Run]) -> Self {
+        match v {
+            [r] => RunList::One(*r),
+            _ => RunList::Many(v.into()),
+        }
+    }
 }
 
 /// One run of a 2D copy: `bytes` from `src` to `dst`.
@@ -958,17 +999,20 @@ pub(crate) fn dma_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
     // leaves the block's run (a block or a hash granule), and a chunk
     // ends at the first block, grid or tile boundary of either side.
     let r = node.routes;
-    let side = |a: u64, read: bool| {
-        let (b, run) = r
-            .locate(a)
-            .unwrap_or_else(|| panic!("address {a:#x} is in no memory block"));
+    let half_of = |b: usize, read: bool| {
         let (half, what) = if read {
             (r.read(node.pe_id, b), "from the source")
         } else {
             (r.write(node.pe_id, b), "to the destination")
         };
-        let half = half.unwrap_or_else(|| panic!("{}: no route {what}", node.pe.name));
-        (half.clone(), run)
+        half.unwrap_or_else(|| panic!("{}: no route {what}", node.pe.name))
+            .clone()
+    };
+    let side = |a: u64, read: bool| {
+        let (b, run) = r
+            .locate(a)
+            .unwrap_or_else(|| panic!("address {a:#x} is in no memory block"));
+        (b, half_of(b, read), run)
     };
     // A 2D copy whose two sides are contiguous is one row.
     let rows = rows.filter(|r| r.src_stride != r.bytes || r.dst_stride != r.bytes);
@@ -979,9 +1023,8 @@ pub(crate) fn dma_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
                     .unwrap_or_else(|| panic!("address {a:#x} is in no memory block"))
             });
             runs.into_iter()
-                .map(|runs| {
-                    let (rh, _) = side(runs[0].src, true);
-                    let (wh, _) = side(runs[0].dst, false);
+                .map(|(runs, (sb, db))| {
+                    let (rh, wh) = (half_of(sb, true), half_of(db, false));
                     let n: u64 = runs.iter().map(|x| x.bytes).sum();
                     let use_of = |p: Option<(AttachId, AttachId)>, dir| {
                         p.map(|(from, to)| RouteUse {
@@ -1005,6 +1048,7 @@ pub(crate) fn dma_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
                                 src_contiguous: rows.src_stride == rows.bytes,
                                 dst_contiguous: rows.dst_stride == rows.bytes,
                             }),
+                            blocks: (sb, db),
                         }),
                         rate: Ratio::new(*beat * clock.num, clock.den),
                         latency: *latency,
@@ -1015,16 +1059,16 @@ pub(crate) fn dma_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
         None => Vec::with_capacity(bytes.div_ceil(tile_bytes) as usize),
     };
     let bytes = if rows.is_some() { 0 } else { bytes };
-    let (mut rh, mut src_run) = side(src.0, true);
-    let (mut wh, mut dst_run) = side(dst.0, false);
+    let (mut sb, mut rh, mut src_run) = side(src.0, true);
+    let (mut db, mut wh, mut dst_run) = side(dst.0, false);
     let mut done = 0u64;
     while done < bytes {
         let (sa, da) = (src.0 + done, dst.0 + done);
         if src_run == 0 {
-            (rh, src_run) = side(sa, true);
+            (sb, rh, src_run) = side(sa, true);
         }
         if dst_run == 0 {
-            (wh, dst_run) = side(da, false);
+            (db, wh, dst_run) = side(da, false);
         }
         let n = (bytes - done)
             .min(tile_bytes)
@@ -1052,6 +1096,7 @@ pub(crate) fn dma_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
                 bytes: n,
                 beat: *beat,
                 runs: None,
+                blocks: (sb, db),
             }),
             rate: Ratio::new(*beat * clock.num, clock.den),
             latency: *latency,
@@ -1084,15 +1129,15 @@ fn runs_2d(
     rows: &Rows,
     tile: u64,
     locate: impl Fn(u64) -> (usize, u64),
-) -> Vec<Vec<Run>> {
+) -> Vec<(Vec<Run>, (usize, usize))> {
     let per_chunk = (tile / rows.bytes).max(1);
     // The pieces of a row, as (offset, bytes): the whole row, or pieces of
     // the tile when the row is longer.
     let piece = if rows.bytes > tile { tile } else { rows.bytes };
-    let mut chunks: Vec<Vec<Run>> = Vec::new();
+    let mut chunks: Vec<(Vec<Run>, (usize, usize))> = Vec::new();
     let mut cur: Vec<Run> = Vec::new();
     let mut cur_rows = 0;
-    let mut cur_blocks = None;
+    let mut cur_blocks = (0, 0);
     for r in 0..rows.count {
         let (s0, d0) = (src + r * rows.src_stride, dst + r * rows.dst_stride);
         let mut off = 0;
@@ -1101,7 +1146,7 @@ fn runs_2d(
             // a chunk.
             let new_row = off == 0;
             if (rows.bytes > tile || (new_row && cur_rows == per_chunk)) && !cur.is_empty() {
-                chunks.push(std::mem::take(&mut cur));
+                chunks.push((std::mem::take(&mut cur), cur_blocks));
                 cur_rows = 0;
             }
             if new_row {
@@ -1113,11 +1158,11 @@ fn runs_2d(
                 let (sb, s_left) = locate(s0 + off);
                 let (db, d_left) = locate(d0 + off);
                 let n = (end - off).min(s_left).min(d_left);
-                if cur_blocks.is_some_and(|b| b != (sb, db)) && !cur.is_empty() {
-                    chunks.push(std::mem::take(&mut cur));
+                if cur_blocks != (sb, db) && !cur.is_empty() {
+                    chunks.push((std::mem::take(&mut cur), cur_blocks));
                     cur_rows = 1;
                 }
-                cur_blocks = Some((sb, db));
+                cur_blocks = (sb, db);
                 cur.push(Run {
                     src: s0 + off,
                     dst: d0 + off,
@@ -1128,7 +1173,7 @@ fn runs_2d(
         }
     }
     if !cur.is_empty() {
-        chunks.push(cur);
+        chunks.push((cur, cur_blocks));
     }
     chunks
 }

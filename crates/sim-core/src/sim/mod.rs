@@ -61,11 +61,15 @@ macro_rules! trace {
 }
 pub(crate) use trace;
 
-/// Calendars are pruned every this many events. Measured: 16 gives 3.8 M
-/// events/s on the benchmark against 2.8 M at 1024 (deeper calendars).
-const PRUNE_EVERY: u64 = 16;
+/// Every calendar is pruned every this many events; a reservation also
+/// prunes the calendars it uses, so the busy ones stay short. Measured
+/// (2026-11-10): the walk over every resource every 16 events took a
+/// quarter of the run time; with pruning on use the interval matters
+/// little between 1,024 and 65,536.
+const PRUNE_EVERY: u64 = 65536;
 
-/// The worker error flag is polled every this many events.
+/// The worker error flag and the pruning horizon are checked every this
+/// many events.
 const POLL_WORKER_EVERY: u64 = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,6 +463,8 @@ pub struct Sim {
     /// latency.
     livelock_cycles: Option<Cycle>,
     livelock: Cycle,
+    /// How far before now a reservation can start (`Sim::prune_reach`).
+    prune_back: Cycle,
     /// Work in progress outside the PEs, so not a deadlock: IMEM_COPY
     /// tasks on the Neutrinos' instruction DMAs, and tasks whose
     /// completion is charged and not yet done (`Event::Complete` pending).
@@ -530,6 +536,7 @@ impl Sim {
             last_progress: 0,
             livelock_cycles: None,
             livelock: Cycle::MAX,
+            prune_back: 0,
             idma_copies: 0,
             completing: 0,
             func_seq: 0,
@@ -1511,6 +1518,7 @@ impl Sim {
         self.routes =
             crate::profile::TransferRoutes::build(&pes, &self.memories, &hashes, &self.topo);
         self.setup_caches();
+        self.prune_back = self.prune_reach();
         self.livelock = self.livelock_cycles.unwrap_or_else(|| {
             let t_retry = self.nus.iter().map(|n| n.cfg.t_retry).max().unwrap_or(0);
             10 * t_retry + self.topo.max_latency()
@@ -1570,15 +1578,53 @@ impl Sim {
             self.now = t;
             self.clock.set(t);
             self.stats.events += 1;
+            self.res.set_horizon(t.saturating_sub(self.prune_back));
             if self.stats.events.is_multiple_of(PRUNE_EVERY) {
-                self.res.prune(t);
+                self.res.prune();
             }
             self.dispatch(ev);
-            if self.stats.events.is_multiple_of(POLL_WORKER_EVERY) && self.plane().failed() {
-                self.worker_failed();
+            if self.stats.events.is_multiple_of(POLL_WORKER_EVERY) {
+                self.check_horizon();
+                if self.plane().failed() {
+                    self.worker_failed();
+                }
             }
         }
+        self.check_horizon();
         self.finish()
+    }
+
+    /// How far before now a reservation can start: the largest route
+    /// latency plus the largest memory latency, a bound on any task's fill
+    /// (its request leg, a route, plus its source block's latency).
+    /// Every reservation but a transfer chunk's starts at or after now.
+    /// An engine without a request rate issues each chunk at or after now.
+    /// A paced engine books a chunk when its request departs (departure
+    /// d <= now) and the chunk starts at or after d plus its task's fill.
+    /// Within one cycle d never decreases: the first chunk booked in the
+    /// cycle departs at now (after a deferral) or at or after its earliest
+    /// start less its fill (issued now), so at or after now less a fill.
+    fn prune_reach(&self) -> Cycle {
+        let memory = self.memories.iter().map(|m| m.load_latency).max();
+        self.topo.max_latency() + memory.unwrap_or(0)
+    }
+
+    /// Stops the run when a reservation started before the pruning
+    /// horizon: it may have seen pruned intervals as free.
+    fn check_horizon(&mut self) {
+        if self.res.early() > 0 {
+            let msg = format!(
+                "{} reservations started before the pruning horizon (now - {} cycles)",
+                self.res.early(),
+                self.prune_back
+            );
+            self.set_fatal(Fatal {
+                time: self.now,
+                nu: NeutrinoId(0),
+                gid: None,
+                error: FatalError::Invalid(msg),
+            });
+        }
     }
 
     /// Installs the tracer of the run: the collector and the tracer of
