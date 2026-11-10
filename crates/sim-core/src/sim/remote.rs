@@ -1168,6 +1168,9 @@ impl Sim {
             return;
         };
         let addr = desc.dst.base;
+        if let Some(dc) = self.depcheck.as_mut() {
+            dc.forwarded(nu, self.nus[nu.0 as usize].calls);
+        }
         let call = TaskCall {
             src: nu,
             call: self.nus[nu.0 as usize].op_call,
@@ -1533,6 +1536,12 @@ impl Sim {
             crate::program::ProgramName::Fixed(s) => s,
             crate::program::ProgramName::AtStart(f) => f(),
         };
+        if self.depcheck.is_some() {
+            let gid = self.nus[parent.0 as usize].rec(task).gid;
+            if let Some(dc) = self.depcheck.as_mut() {
+                dc.program_start(child, Some(gid));
+            }
+        }
         let n = &mut self.nus[child.0 as usize];
         n.prog_name = name;
         n.parent_task = Some((parent, task));

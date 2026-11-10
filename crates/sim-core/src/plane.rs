@@ -374,7 +374,7 @@ fn check(m: &mut NullMarks, g: u64, op: &FuncOp, addr: u64, len: u64) {
 /// its stored shape, with the halves of split operands by the Atlas tile
 /// `tile`), and C when it accumulates, of a matmul (row by row); the read
 /// entries of a Muon task's kernel (the registry's `time`).
-fn reads(desc: &Descriptor, tile: [u64; 2]) -> Vec<(u64, u64)> {
+pub(crate) fn reads(desc: &Descriptor, tile: [u64; 2]) -> Vec<(u64, u64)> {
     match desc.args {
         Args::Dma {
             src, bytes, rows, ..

@@ -41,6 +41,8 @@
 //!
 //! * `global`: `msg_latency` (extra cycles per remote-protocol message),
 //!   `cocharge` (own | longest),
+//!   `check_deps` (true: the dependency check of every read,
+//!   [`crate::Sim::set_check_deps`]; default false),
 //!   `livelock_cycles` (idle cycles with continuing resends that stop the
 //!   run; default 10 x the largest `t_retry` plus the longest route
 //!   latency), `flow` (readyvalid | ticket), `hop_queue` (messages one
@@ -527,6 +529,10 @@ struct Global {
     hop_queue: Option<usize>,
     cocharge: Option<String>,
     livelock_cycles: Option<u64>,
+    /// Check that every read follows its writer through the declared
+    /// ordering (default false; [`crate::Sim::set_check_deps`]).
+    #[serde(default)]
+    check_deps: bool,
     /// "default" or "zero": the instructions of RV programs at their
     /// `neutrino.scalar` costs, or at 0 cycles on every node.
     rv_instruction_costs: Option<String>,
@@ -1183,6 +1189,9 @@ impl Builder {
         }
         if let Some(c) = g.livelock_cycles {
             sim.set_livelock_cycles(c);
+        }
+        if g.check_deps {
+            sim.set_check_deps(true);
         }
         match g.rv_instruction_costs.as_deref() {
             None | Some("default" | "zero") => {}

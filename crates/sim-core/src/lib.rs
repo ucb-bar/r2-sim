@@ -49,6 +49,7 @@ pub use resource::{
     ResourceStats, Resources, SCALE,
 };
 pub use sim::cache::{CacheCounts, CacheFlush, CacheStats};
+pub use sim::depcheck::{DepCheckReport, DepFinding, DepGroup};
 pub use sim::{Flow, Sim, MESSAGE_KINDS};
 pub use stats::{
     Blocked, BlockedProgram, ChunkRec, Fatal, FatalError, FullTable, LoadRec, OpenPendingRec,

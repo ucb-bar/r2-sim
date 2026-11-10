@@ -101,6 +101,7 @@ fn parse(argv: &[String]) -> Result<Options, String> {
                     f => return Err(format!("--flow {f}")),
                 })
             }
+            "--check-deps" => a.sets.push("global.check_deps=true".into()),
             "--null-loads" => {
                 a.zero_loads = match val()?.as_str() {
                     "zero" => true,

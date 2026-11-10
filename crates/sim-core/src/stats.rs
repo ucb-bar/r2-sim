@@ -394,6 +394,10 @@ pub struct Stats {
     /// the stats JSON when 0.
     #[serde(skip_serializing_if = "is_zero")]
     pub zero_loads: u64,
+    /// The dependency check's result ([`crate::Sim::set_check_deps`]);
+    /// not in the stats JSON without the check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dep_check: Option<crate::sim::depcheck::DepCheckReport>,
     /// The wall-clock timeline of the timing thread and the functional
     /// worker, when on ([`crate::Sim::set_thread_timeline`]); ordered by
     /// start. Not in the stats JSON.

@@ -22,7 +22,7 @@ use sim_core::{build_config_file, Built, FatalError, ProfileRegistry, SimWarning
 /// The command line.
 pub const USAGE: &str = "usage: r2sim run --config C --program rv [--param args=NAME] [--param limit=N] \
 [--functional null|builtin|python] [--image FILE.toml] [--image-out FILE.safetensors] [--stats OUT] [--timeline] [--thread-timeline FILE.jsonl] [--quantize tile|none] \
-[--cocharge longest|own] [--flow readyvalid|ticket] [--null-loads error|zero] [--phase-stats] [--operand-reuse none|row_panel] [--acc-buffer BYTES] [--set PATH=VALUE ...] [--trace-out DIR [--bin CYCLES] [--window A:B] [--node PATH]] [--trace-raw DIR [--trace-zstd] [--trace-config FILE]] [--no-diagnostics]
+[--cocharge longest|own] [--flow readyvalid|ticket] [--null-loads error|zero] [--check-deps] [--phase-stats] [--operand-reuse none|row_panel] [--acc-buffer BYTES] [--set PATH=VALUE ...] [--trace-out DIR [--bin CYCLES] [--window A:B] [--node PATH]] [--trace-raw DIR [--trace-zstd] [--trace-config FILE]] [--no-diagnostics]
        r2sim kernels: prints the Muon kernel registry as JSON (the key kernels of a plug-in's configuration)";
 
 /// A functional backend of the command line.
@@ -753,6 +753,18 @@ fn print_summary(out: &Out, stats: &Stats, nodes: &[String]) {
         out.end_time, out.driver_scalar_utilization, out.wall_seconds, out.events
     );
     println!("  {spread}");
+    if let Some(d) = &stats.dep_check {
+        println!(
+            "  --check-deps: {} reads ({} B) checked; {} unordered (reader, writer) pairs, {} B, {} readers",
+            d.reads, d.read_bytes, d.unordered_pairs, d.unordered_bytes, d.readers
+        );
+        for f in d.findings.iter().take(5) {
+            println!(
+                "    {} (label {:?}) reads [{:#x}, {:#x}) of {} (label {:?}) without an order",
+                f.reader, f.reader_label, f.first.0, f.first.1, f.writer, f.writer_label
+            );
+        }
+    }
     if out.null_loads.is_some() {
         println!(
             "  --null-loads zero: {} loads without data returned zeros (timing only)",

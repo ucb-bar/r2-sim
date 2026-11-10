@@ -11,6 +11,7 @@
 //! Messages, remote dependencies and `spawn_child` are in [`remote`].
 
 pub mod cache;
+pub mod depcheck;
 mod remote;
 
 use std::cell::{Cell, RefCell};
@@ -477,6 +478,8 @@ pub struct Sim {
     /// A load from a plane without data returns zeros
     /// ([`Sim::set_zero_loads`]).
     zero_loads: bool,
+    /// The dependency check ([`Sim::set_check_deps`]).
+    depcheck: Option<Box<depcheck::DepCheck>>,
     stats: Stats,
 }
 
@@ -540,6 +543,7 @@ impl Sim {
             tracer: None,
             race: RaceCheck::Fatal,
             zero_loads: false,
+            depcheck: None,
             stats: Stats::default(),
         }
     }
@@ -607,6 +611,16 @@ impl Sim {
     /// data").
     pub fn set_zero_loads(&mut self, on: bool) {
         self.zero_loads = on;
+    }
+
+    /// With `on`, checks that every byte a task or an RV program reads was
+    /// last written by a transitive predecessor of the reader through the
+    /// declared ordering (keys, program waits and order, spawns), and
+    /// reports the reads that are not ([`Stats::dep_check`],
+    /// [`depcheck`]). For small runs: the check keeps a node per task and
+    /// the last writer of every byte.
+    pub fn set_check_deps(&mut self, on: bool) {
+        self.depcheck = on.then(Default::default);
     }
 
     /// What a racy load does (default: stop the run).
@@ -1622,6 +1636,12 @@ impl Sim {
             self.deadlock(NeutrinoId(0));
         }
         self.stats.stages = self.stage_stats();
+        if let Some(dc) = self.depcheck.take() {
+            let names: Vec<String> = (0..self.nus.len())
+                .map(|i| self.topo.path_name(NeutrinoId(i as u32)))
+                .collect();
+            self.stats.dep_check = Some(dc.finish(|nu| names[nu.0 as usize].clone()));
+        }
         let plane = self.plane.take().expect("functional plane");
         let (joined, late, mut backend, timeline) = plane.finish(self.now);
         self.stats.thread_timeline = timeline;
@@ -1771,6 +1791,14 @@ impl Sim {
         self.nus[nu.0 as usize].state = ProgState::Idle;
         let now = self.now;
         trace!(self, t => t.program_return(nu, now));
+        if self.depcheck.is_some() {
+            let spawn = self.nus[nu.0 as usize]
+                .parent_task
+                .map(|(p, t)| self.nus[p.0 as usize].rec(t).gid);
+            if let Some(dc) = self.depcheck.as_mut() {
+                dc.program_return(nu, spawn);
+            }
+        }
         let n = &mut self.nus[nu.0 as usize];
         let parent = n.parent_task.take();
         // Program return frees the done unversioned entries
@@ -1961,6 +1989,12 @@ impl Sim {
     /// Executes the pending request after its cost.
     fn exec(&mut self, nu: NeutrinoId) {
         let req = self.nus[nu.0 as usize].op.take().expect("pending request");
+        if let (Request::Wait(key), Some(dc)) = (&req, self.depcheck.as_mut()) {
+            // A wait orders the producers of its key before the program's
+            // later invokes, loads and stores (a stalled wait that runs
+            // again adds a second, equal position).
+            dc.wait(nu, *key, *key == FENCE);
+        }
         match req {
             Request::Invoke(desc) => {
                 self.exec_invoke(nu, desc);
@@ -2363,6 +2397,9 @@ impl Sim {
             Request::Load { addr, len } => self.load(nu, addr, len),
             Request::Store { addr, bytes } => {
                 let range = Range::from_len(addr.0, bytes.len() as u64);
+                if let Some(dc) = self.depcheck.as_mut() {
+                    dc.store(nu, addr.0, bytes.len() as u64, self.now);
+                }
                 let seq = self.emit(nu, None, OpKind::Store { addr, bytes });
                 if self.track_writers {
                     self.writers.insert(range, seq, None);
@@ -2376,6 +2413,9 @@ impl Sim {
     /// A functional sync point (r2sim spec Section 3.10).
     fn load(&mut self, nu: NeutrinoId, addr: Addr, len: u64) {
         let range = Range::from_len(addr.0, len);
+        if let Some(dc) = self.depcheck.as_mut() {
+            dc.load(nu, addr.0, len, self.now);
+        }
         // Race check in the owner's tables (a debug check with no cost): a
         // writer that is issued and not done. Writers still in the scoreboard are not
         // a race: their op is not emitted yet.
@@ -2791,6 +2831,9 @@ impl Sim {
         let (dst, untracked) = (desc.dst, desc.untracked);
         if self.tracer.is_some() {
             self.trace_invoke_entries(nu, gid, dst, inv.version, &inv.effects);
+        }
+        if let Some(dc) = self.depcheck.as_mut() {
+            dc.task_entered(gid, nu, (call.src, call.n), &desc, inv.version);
         }
         let n = &mut self.nus[nu.0 as usize];
         let slot = inv.task.0 as usize;
@@ -3223,6 +3266,13 @@ impl Sim {
             self.pes[pe.0 as usize].ready.pop_front();
             let now = self.now;
             trace!(self, t => t.task_issue(gid, now, profile.chunks.len()));
+            if let Some(dc) = self.depcheck.as_mut() {
+                let tile = match self.pes[pe.0 as usize].cfg.params {
+                    crate::config::PeParams::Atlas { tile, .. } => tile,
+                    _ => crate::func::DEFAULT_TILE,
+                };
+                dc.task_issue(gid, &desc, tile, now);
+            }
             let seq = self.emit(nu, Some(gid), OpKind::Task(desc));
             self.nus[nu.0 as usize].rec_mut(t).seq = seq;
             self.unstall(nu);
@@ -3543,6 +3593,9 @@ impl Sim {
         };
         let granule = n.tables.config().granule;
         let holds = std::mem::take(&mut n.rec_mut(t).holds);
+        if let Some(dc) = self.depcheck.as_mut() {
+            dc.task_complete(gid, &n.rec(t).desc, self.now);
+        }
         let fx = n.tables.complete(t);
         let now = self.now;
         trace!(self, t => t.task_complete(gid, now));
