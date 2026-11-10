@@ -458,6 +458,11 @@ pub struct Sim {
     /// latency.
     livelock_cycles: Option<Cycle>,
     livelock: Cycle,
+    /// Work in progress outside the PEs, so not a deadlock: IMEM_COPY
+    /// tasks on the Neutrinos' instruction DMAs, and tasks whose
+    /// completion is charged and not yet done (`Event::Complete` pending).
+    idma_copies: usize,
+    completing: usize,
     func_seq: u64,
     next_gid: u64,
     zero_time: bool,
@@ -522,6 +527,8 @@ impl Sim {
             last_progress: 0,
             livelock_cycles: None,
             livelock: Cycle::MAX,
+            idma_copies: 0,
+            completing: 0,
             func_seq: 0,
             next_gid: 0,
             zero_time: false,
@@ -1705,7 +1712,10 @@ impl Sim {
             Event::NuExec(nu) => self.exec(nu),
             Event::ChunkEnd { pe, nu, task } => self.chunk_end(pe, nu, task),
             Event::ChunkIssue { pe, nu, task } => self.chunk_issue(pe, nu, task),
-            Event::Complete { nu, task } => self.complete(nu, task),
+            Event::Complete { nu, task } => {
+                self.completing -= 1;
+                self.complete(nu, task)
+            }
             Event::ImemCopyDone { nu, task } => self.imem_copy_done(nu, task),
             Event::MemDone(nu) => self.mem_done(nu),
             Event::MsgArrive { msg } => self.msg_arrive(msg),
@@ -1845,6 +1855,7 @@ impl Sim {
         let (r, cost) = (n.complete_port, n.cfg.costs.complete);
         let gid = n.rec(t).gid;
         let end = self.charge(r, cost, Who::Task(gid));
+        self.completing += 1;
         self.queue.push(end, Event::Complete { nu, task: t });
     }
 
@@ -3100,12 +3111,14 @@ impl Sim {
         let end = self
             .reserve(&[Demand::work(r, bytes)], earliest, Who::Task(gid))
             .end;
+        self.idma_copies += 1;
         self.queue.push(end, Event::ImemCopyDone { nu, task: t });
     }
 
     /// The copy of an IMEM_COPY ended: its bytes go into the child's IMEM,
     /// and the task completes.
     fn imem_copy_done(&mut self, nu: NeutrinoId, t: TaskId) {
+        self.idma_copies -= 1;
         let Args::ImemCopy {
             child,
             src,

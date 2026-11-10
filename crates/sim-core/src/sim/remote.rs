@@ -269,6 +269,9 @@ pub(crate) struct Msg {
 pub(crate) struct StageQ {
     /// Messages in the stage, in order.
     fifo: std::collections::VecDeque<u32>,
+    /// Messages in `fifo` that are not resends after a reject (`Msg::retry`):
+    /// when the head leaves, they move closer to their receivers.
+    firm: usize,
     /// Entries held: messages on their way into the stage, in it, and
     /// leaving it.
     occ: usize,
@@ -484,7 +487,9 @@ impl Sim {
     /// Puts message `id` into stage `s` (its entry is already held for a
     /// hop stage; a source entry is taken here).
     fn enqueue(&mut self, s: Stage, id: u32) {
+        let firm = !self.msgs[id as usize].as_ref().expect("message").retry;
         let q = self.stages.entry(s).or_default();
+        q.firm += usize::from(firm);
         if matches!(s, Stage::Source(..)) {
             q.occ += 1;
         }
@@ -601,11 +606,21 @@ impl Sim {
         }
     }
 
-    /// The head of stage `s` leaves it (its entry frees later).
+    /// The head of stage `s` leaves it (its entry frees later). The
+    /// head's move is progress when it is not a resend, or when a message
+    /// that is not a resend waits behind it: the deadlock detector does not
+    /// count resends, but a resend that leaves a stage moves the messages
+    /// behind it.
     fn leave(&mut self, s: Stage) {
         let now = self.now;
         let q = self.stages.get_mut(&s).expect("stage");
-        q.fifo.pop_front();
+        let id = q.fifo.pop_front().expect("a head");
+        let firm = !self.msgs[id as usize].as_ref().expect("message").retry;
+        q.firm -= usize::from(firm);
+        if q.firm > 0 {
+            self.last_progress = self.now;
+        }
+        let q = self.stages.get_mut(&s).expect("stage");
         if let Some(t) = q.hol_since.take() {
             q.hol += now - t;
         }
@@ -1038,8 +1053,10 @@ impl Sim {
         let m = self.msgs[id as usize].as_mut().expect("message");
         m.ticketed = true;
         m.seq = seq;
+        let firm = !m.retry;
         let src = Stage::Source(nu.0, INVOKE);
         let q = self.stages.entry(src).or_default();
+        q.firm += usize::from(firm);
         q.occ += 1;
         q.peak = q.peak.max(q.occ);
         q.fifo.push_front(id);
@@ -1202,11 +1219,16 @@ impl Sim {
     }
 
     /// No issue, no completion and no message moved for the detector's
-    /// cycles, no PE runs, and no program sleeps until a later cycle.
+    /// cycles (a resend moving counts only when a message that is not a
+    /// resend waits behind it), no PE runs, no task is between its end and
+    /// its completion or on an instruction DMA, and no program sleeps until
+    /// a later cycle.
     fn deadlocked(&self) -> bool {
         let idle = self.now.saturating_sub(self.last_progress);
         idle > self.livelock
             && self.pes.iter().all(|p| p.running.is_empty())
+            && self.idma_copies == 0
+            && self.completing == 0
             && !self
                 .nus
                 .iter()
