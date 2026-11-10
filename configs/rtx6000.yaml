@@ -34,7 +34,7 @@ global:
   clock_ghz: 2.617
   msg_bytes: 64
   flow: readyvalid
-  hop_queue: 1
+  hop_queue: 4             # messages per hop stage and class (decided 2026-11-09: one message per hop made a Resolve fan-out queue)
   address:
     fields: [{name: gpc, bits: 4}, {name: sm, bits: 5}]
     offset_bits: 38
