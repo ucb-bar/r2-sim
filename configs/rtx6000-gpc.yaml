@@ -5,13 +5,14 @@
 #
 # * clsbus: the GPC crossbar, 512 B/cycle per port in 32 B beats (16 SM
 #   links at 32; no limit observed inside a GPC).
-# * Link to the device crossbar: 276 B/cycle per direction in 32 B beats,
-#   the measured read rate of one GPC (the 14 SMs of one GPC: 275.9 B per SM
-#   cycle at the boost point; 14 SMs spread over GPCs: 421.9). This is a
-#   calibration point, not a match: on the card the limit is the data in
-#   flight per GPC (about 97 KB at both lock points, Little's law), so it
-#   scales with latency and saturates gradually, where a link rate gives a
-#   sharp knee. Latency 54 cycles (two thirds of the 81 per direction of
+# * Link to the device crossbar: no rate; the limit is the data in flight
+#   per GPC, as on the card: 97,100 B (Little's law at the card's
+#   load-to-use latency, 354 SM cycles at the boost point and 308 at the
+#   base point), held from a request's departure to the data's use
+#   (`inflight_tail` 43: the SM's own load path after the data arrives).
+#   One GPC then reads 272.9 B per SM cycle at boost and 313.6 at base
+#   (the card 275.9 and 314), where a 276 B/cycle link rate cannot follow
+#   the clock. Latency 54 cycles (two thirds of the 81 per direction of
 #   fabric latency, rtx6000-sm.yaml). The control link: 64 B/cycle,
 #   latency 54 as the data link.
 # * No copy engine: SM transfers are the SMs' own (rtx6000-sm.yaml).
@@ -19,7 +20,8 @@
 fabric:
   - {name: clsbus, topology: xbar, bw_bytes: 512, beat_bytes: 32}
   - {name: clcbus, topology: xbar, bw_bytes: 64, control: true}
-  - {name: clsbus_to_sbus, topology: link, from: $this.clsbus, to: $parent.sbus, bw_bytes: 276, beat_bytes: 32, latency: 54}
+  - {name: clsbus_to_sbus, topology: link, from: $this.clsbus, to: $parent.sbus, beat_bytes: 32, latency: 54,
+     inflight_bytes: 97100, inflight_hold: round_trip, inflight_tail: 43}
   - {name: clcbus_to_cbus, topology: link, from: $this.clcbus, to: $parent.cbus, bw_bytes: 64, latency: 54, control: true}
 memory:
   - {name: sync, type: sync, addr: [[0x1F0000000, 0x1F1000000]]}

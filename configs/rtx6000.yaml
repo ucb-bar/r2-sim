@@ -23,8 +23,8 @@
 #   gpc g         (g + 1) << 43: its sync space
 #   gpc g, SM s   ((g + 1) << 43) | ((s + 1) << 38): its smem and sync space
 #
-# Not modeled (recorded): the data in flight per GPC, which limits the
-# card's GPC read rate (rtx6000-gpc.yaml); DRAM traffic does not pass
+# The GPC read limit is the data in flight per GPC (rtx6000-gpc.yaml).
+# Not modeled (recorded): DRAM traffic does not pass
 # through the L2 slice ports (each slice fronts its channels on the card);
 # the card's remote SMEM in a cluster (DSMEM);
 # MIG is off; 192 SMs stand for 188.
