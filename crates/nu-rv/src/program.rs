@@ -50,7 +50,8 @@
 use std::rc::Rc;
 
 use nu_iss::{
-    decode as decode_insn, Bus, Event, Fault, Hart, Inst, CSR_CACHE_FLUSH, CSR_MARK, CSR_SIM_CYCLE,
+    decode as decode_insn, Bus, Event, Fault, Hart, Inst, CSR_CACHE_FLUSH, CSR_COST_SCOPE,
+    CSR_MARK, CSR_SIM_CYCLE,
 };
 use nu_model::{Addr, NeutrinoId, Range};
 use sim_core::{abi, Args, Built, CoreMem, Descriptor, NuCtx, OpcodeId, ProgramName, ScalarCosts};
@@ -294,9 +295,14 @@ fn batch(
             };
         };
         bus.resumed = false;
+        // An instruction in the cost scope (CSR 0x8C3 set when it starts)
+        // is free.
+        let free = hart.cost_free;
         match hart.step(bus) {
             Ok(ev) => {
-                *cycles += cost(c, &inst, pc, len, hart.pc, bus.resumed);
+                if !free {
+                    *cycles += cost(c, &inst, pc, len, hart.pc, bus.resumed);
+                }
                 if let Some(ev) = ev {
                     return Stop::Event(ev);
                 }
@@ -328,7 +334,7 @@ fn batch(
             }
             Err(Fault::Csr { csr, .. }) => {
                 let msg = match csr {
-                    CSR_MARK | CSR_CACHE_FLUSH => {
+                    CSR_MARK | CSR_CACHE_FLUSH | CSR_COST_SCOPE => {
                         format!("CSR {csr:#x} is write-only (csrrw or csrrwi with rd = x0)")
                     }
                     CSR_SIM_CYCLE => format!(

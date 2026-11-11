@@ -1,8 +1,9 @@
 //! The CSRs of r2-sim for RV programs (not the Neutrino ISA): a write of
 //! CSR 0x8C0 is a phase mark named by its id, a write of CSR 0x8C1 empties
 //! the cache of the DRAM; a read of either is an error. CSR 0x8C2 is the
-//! simulated cycle: a read gives it, a write stalls until a cycle. And the
-//! option `global.rv_instruction_costs: zero`.
+//! simulated cycle: a read gives it, a write stalls until a cycle. CSR
+//! 0x8C3 is the cost scope: instructions that start while it is set are
+//! free. And the option `global.rv_instruction_costs: zero`.
 
 mod common;
 
@@ -279,4 +280,44 @@ fn zero_instruction_costs_leave_the_tasks_times() {
         format!("{e:?}").contains("unknown rv_instruction_costs"),
         "{e:?}"
     );
+}
+
+const COST: u32 = 0x8c3;
+
+#[test]
+fn instructions_in_the_cost_scope_are_free() {
+    // An instruction is charged by the scope at its start: the write that
+    // sets CSR 0x8C3 costs its cycle (1, ALU class), the instructions after
+    // it are free up to and including the write that clears it. So the
+    // mark 0 is at cycle 3 (2 ALU before the scope, the mark's own write),
+    // not 9; the mark 1 two ALU cycles later.
+    let code = [
+        rv::addi(rv::A0, rv::ZERO, 1),
+        rv::csrw(COST, rv::A0),
+        rv::addi(rv::A1, rv::ZERO, 2),
+        rv::ld(rv::T0, rv::ZERO, common::CONST),
+        rv::addi(rv::T1, rv::ZERO, 3),
+        rv::csrw(COST, rv::ZERO),
+        rv::csrw(MARK, rv::ZERO),
+        rv::addi(rv::A1, rv::ZERO, 2),
+        rv::csrw(MARK, rv::A0),
+        rv::exit(),
+    ];
+    let mut b = two_p();
+    b.sim.set_marks(true);
+    let r = run_on(b, &image(&code, &[0]), &[], nu_rv::DEFAULT_LIMIT);
+    assert_eq!(r.stats.fatal, None);
+    let marks: Vec<(&str, u64)> = r
+        .stats
+        .marks
+        .iter()
+        .map(|m| (m.name.as_str(), m.time))
+        .collect();
+    assert_eq!(marks, [("0", 3), ("1", 5)]);
+}
+
+#[test]
+fn the_cost_scope_csr_is_write_only() {
+    let r = run(&image(&[rv::csrr(rv::A0, COST), rv::exit()], &[]), &[]);
+    assert!(fatal(&r).contains("is write-only"), "{}", fatal(&r));
 }

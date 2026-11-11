@@ -126,6 +126,10 @@ pub struct Hart {
     pub uncertain: bool,
     /// The shadow call stack (the return-address hints of JAL and JALR).
     pub calls: CallStack,
+    /// CSR 0x8C3 (simulator-only, write-only): while set, the client
+    /// charges no cycles for the hart's instructions (a cost scope for
+    /// analysis).
+    pub cost_free: bool,
 }
 
 /// A shadow call stack that follows the return-address-stack hints of
@@ -178,6 +182,9 @@ pub const CSR_CACHE_FLUSH: u16 = 0x8c1;
 /// The simulated cycle (simulator-only): a read gives it, a write of T
 /// stalls the hart until cycle T.
 pub const CSR_SIM_CYCLE: u16 = 0x8c2;
+/// The cost scope (simulator-only, write-only): a write of a value other
+/// than 0 sets it, a write of 0 clears it ([`Hart::cost_free`]).
+pub const CSR_COST_SCOPE: u16 = 0x8c3;
 const CSR_CYCLE: u16 = 0xc00;
 const CSR_INSTRET: u16 = 0xc02;
 const CSR_MHARTID: u16 = 0xf14;
@@ -193,6 +200,7 @@ impl Hart {
             retired: 0,
             uncertain: false,
             calls: CallStack::default(),
+            cost_free: false,
         }
     }
 
@@ -345,6 +353,23 @@ impl Hart {
                 } else {
                     Event::CacheFlush { pc }
                 });
+            }
+            Csr {
+                f,
+                rd,
+                rs1,
+                uimm,
+                csr: CSR_COST_SCOPE,
+            } => {
+                // Write-only, as the mark: csrrw and csrrwi with rd = x0.
+                if !matches!(f, 1 | 5) || rd != 0 {
+                    return Err(Fault::Csr {
+                        pc,
+                        csr: CSR_COST_SCOPE,
+                    });
+                }
+                let v = if f == 5 { uimm as u64 } else { self.get(rs1).0 };
+                self.cost_free = v != 0;
             }
             Csr {
                 f,
