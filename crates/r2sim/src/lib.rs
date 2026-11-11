@@ -758,9 +758,20 @@ fn print_summary(out: &Out, stats: &Stats, nodes: &[String]) {
             "  --check-deps: {} reads ({} B) checked; {} unordered (reader, writer) pairs, {} B, {} readers",
             d.reads, d.read_bytes, d.unordered_pairs, d.unordered_bytes, d.readers
         );
-        for f in d.findings.iter().take(5) {
+        if d.stale_key_pairs > 0 {
             println!(
-                "    {} (label {:?}) reads [{:#x}, {:#x}) of {} (label {:?}) without an order",
+                "  --check-deps: {} (reader, writer) pairs, {} B, read another version than the key the reader names",
+                d.stale_key_pairs, d.stale_key_bytes
+            );
+        }
+        for f in d.findings.iter().take(5) {
+            let how = if f.kind == "stale_key" {
+                "as another version than the key it names"
+            } else {
+                "without an order"
+            };
+            println!(
+                "    {} (label {:?}) reads [{:#x}, {:#x}) of {} (label {:?}) {how}",
                 f.reader, f.reader_label, f.first.0, f.first.1, f.writer, f.writer_label
             );
         }

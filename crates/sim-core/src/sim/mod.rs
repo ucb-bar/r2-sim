@@ -2109,7 +2109,7 @@ impl Sim {
             Request::VersionReset => {
                 self.nus[nu.0 as usize].tables.vreset_all();
                 if let Some(dc) = self.depcheck.as_mut() {
-                    dc.versions_cleared(nu);
+                    dc.versions_cleared(nu, None);
                 }
                 let now = self.now;
                 trace!(self, t => t.entries_clear(nu, Table::Versions, now));
@@ -2125,7 +2125,7 @@ impl Sim {
                     return self.fatal(nu, None, FatalError::Dep(err));
                 }
                 if let Some(dc) = self.depcheck.as_mut() {
-                    dc.versions_cleared(nu);
+                    dc.versions_cleared(nu, Some(e));
                 }
                 let now = self.now;
                 trace!(self, t => t.entries_clear(nu, Table::Versions, now));

@@ -38,7 +38,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use nu_model::{Dep, NeutrinoId};
+use nu_model::{version_order, Dep, NeutrinoId, EPOCH_SHIFT};
 
 use crate::profile::{Args, Descriptor, Dtype};
 use crate::time::Cycle;
@@ -50,7 +50,12 @@ pub struct DepFinding {
     /// wrote them before (a missing dependency). `overwritten`: the writer
     /// before the last one is a predecessor of the reader, and the last
     /// writer replaced its bytes before the reader read them without an
-    /// order after the reader (a write-after-read race).
+    /// order after the reader (a write-after-read race). `stale_key`: the
+    /// reader follows the last writer, but it names a versioned key whose
+    /// producer wrote those bytes, and the last writer is not a producer
+    /// it names (it reads another version than the one it names: a key
+    /// that an earlier producer of the same key already satisfied, or a
+    /// version overwritten before the read).
     pub kind: &'static str,
     /// The reader: a task (`task <gid>`) or a program (`program <node>`).
     pub reader: String,
@@ -99,6 +104,11 @@ pub struct DepCheckReport {
     pub read_after_write_bytes: u64,
     pub overwritten_pairs: u64,
     pub overwritten_bytes: u64,
+    /// (reader, writer) pairs that are ordered but where the reader reads
+    /// another version than the keys it names (`stale_key`), and their
+    /// bytes; not in the unordered counts.
+    pub stale_key_pairs: u64,
+    pub stale_key_bytes: u64,
     /// Distinct readers with an unordered read.
     pub readers: u64,
     /// The first findings, by reader and writer (at most [`KEEP`]).
@@ -148,7 +158,7 @@ struct Open {
     first: (u64, u64),
     bytes: u64,
     read_at: Cycle,
-    overwritten: bool,
+    kind: &'static str,
 }
 
 /// The dependency check's state.
@@ -164,8 +174,14 @@ pub(crate) struct DepCheck {
     /// vreset_all, an epoch change) starts its versions again, so a key of
     /// an earlier generation names a producer only while it is in flight.
     generation: HashMap<u64, u64>,
-    /// The bases with versioned tasks, by owner.
+    /// The bases with versioned tasks, by owner, and the owner of each.
     owned: HashMap<NeutrinoId, HashSet<u64>>,
+    owner: HashMap<u64, NeutrinoId>,
+    /// Base -> the reset generation and the version of its latest
+    /// versioned task: the base's counter while the generation is current.
+    latest: HashMap<u64, (u64, u64)>,
+    /// Each Neutrino's epoch (set at a program start and by `epoch`).
+    epoch: HashMap<NeutrinoId, u64>,
     /// Base -> the entry node of its latest versioned task.
     entry: HashMap<u64, u32>,
     /// Versioned keys whose producer has not entered: the nodes to give it.
@@ -188,7 +204,13 @@ pub(crate) struct DepCheck {
     /// Reachability answers per (reader, writer).
     cache: HashMap<(u32, u32), bool>,
     open: BTreeMap<(u32, u32), Open>,
-    readers: HashSet<u32>,
+    /// The versioned keys each reader (a task or a program position)
+    /// names, with the producer the key bound (`None` until it enters).
+    named: HashMap<u32, Vec<(u64, u64, Option<u32>)>>,
+    /// The bytes each versioned producer wrote.
+    wrote: HashMap<u32, Vec<(u64, u64)>>,
+    /// The versioned producers.
+    producers: HashSet<u32>,
     report: DepCheckReport,
 }
 
@@ -214,16 +236,27 @@ impl DepCheck {
         match key {
             Dep::Versioned { addr, version } => {
                 // As the tables look a key up: an in-flight producer first
-                // (also one entered before a reset), then the producers
-                // since the base's last reset; otherwise the key waits for
-                // its producer.
-                let generation = self.generation.get(&addr).copied().unwrap_or(0);
-                match self.versioned.get(&(addr, version)) {
-                    Some(&(g, p)) if g == generation || self.nodes[p as usize].done.is_none() => {
-                        self.nodes[node as usize].preds.push(p)
+                // (also one entered before a reset); then the base's
+                // counter at its owner (the latest version since the last
+                // reset, else the owner's epoch): a version not after it
+                // is done and names its last producer; a later one waits
+                // for its producer.
+                let rec = self.versioned.get(&(addr, version)).map(|&(_, p)| p);
+                let bound = match rec {
+                    Some(p) if self.nodes[p as usize].done.is_none() => Some(p),
+                    _ if self.done_by_counter(addr, version) => rec,
+                    _ => {
+                        self.pending.entry((addr, version)).or_default().push(node);
+                        None
                     }
-                    _ => self.pending.entry((addr, version)).or_default().push(node),
+                };
+                if let Some(p) = bound {
+                    self.nodes[node as usize].preds.push(p);
                 }
+                self.named
+                    .entry(node)
+                    .or_default()
+                    .push((addr, version, bound));
             }
             Dep::Unversioned(a) => {
                 let covers = self.covers(a);
@@ -240,6 +273,24 @@ impl DepCheck {
                 }
             }
         }
+    }
+
+    /// True when the tables of `addr`'s owner find `version` done by the
+    /// base's counter (not after it). A base with no producer yet has no
+    /// known owner: not done.
+    fn done_by_counter(&self, addr: u64, version: u64) -> bool {
+        let Some(owner) = self.owner.get(&addr) else {
+            return false;
+        };
+        let generation = self.generation.get(&addr).copied().unwrap_or(0);
+        let counter = match self.latest.get(&addr) {
+            Some(&(g, v)) if g == generation => v,
+            _ => self.epoch.get(owner).copied().unwrap_or(0) << EPOCH_SHIFT,
+        };
+        matches!(
+            version_order(version, counter),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        )
     }
 
     /// The unversioned producers whose range holds `a`.
@@ -308,8 +359,16 @@ impl DepCheck {
             let generation = self.generation.get(&key.0).copied().unwrap_or(0);
             self.versioned.insert(key, (generation, node));
             self.owned.entry(nu).or_default().insert(key.0);
+            self.owner.insert(key.0, nu);
+            self.latest.insert(key.0, (generation, v));
+            self.producers.insert(node);
             for w in self.pending.remove(&key).unwrap_or_default() {
                 self.nodes[w as usize].preds.push(node);
+                for e in self.named.get_mut(&w).into_iter().flatten() {
+                    if (e.0, e.1) == key && e.2.is_none() {
+                        e.2 = Some(node);
+                    }
+                }
             }
         } else if !desc.dst.is_empty() {
             let (base, bound) = (desc.dst.base, desc.dst.bound);
@@ -337,8 +396,11 @@ impl DepCheck {
     }
 
     /// The version table of `nu` was cleared (vreset_all, an epoch change
-    /// or a program start).
-    pub fn versions_cleared(&mut self, nu: NeutrinoId) {
+    /// or a program start); `epoch`: its new epoch, if it changed.
+    pub fn versions_cleared(&mut self, nu: NeutrinoId, epoch: Option<u64>) {
+        if let Some(e) = epoch {
+            self.epoch.insert(nu, e);
+        }
         for b in self.owned.get(&nu).cloned().unwrap_or_default() {
             self.version_reset(b);
         }
@@ -412,8 +474,13 @@ impl DepCheck {
             return;
         };
         self.nodes[node as usize].done = Some(now);
-        for (a, n) in writes(desc) {
+        let w = writes(desc);
+        for &(a, n) in &w {
             self.write(a, a + n, node);
+        }
+        if self.producers.contains(&node) {
+            self.wrote
+                .insert(node, w.iter().map(|&(a, n)| (a, a + n)).collect());
         }
     }
 
@@ -483,19 +550,45 @@ impl DepCheck {
             .map(|(&b, &(e, w, p))| (b.max(lo), e.min(hi), w, p))
             .collect();
         for (a, b, w, before) in segs {
-            if w == reader || self.reaches(reader, w) {
+            if w == reader {
                 continue;
             }
-            let overwritten = before.is_some_and(|p| p == reader || self.reaches(reader, p));
+            let kind = if self.reaches(reader, w) {
+                if !self.stale(reader, (a, b), w) {
+                    continue;
+                }
+                "stale_key"
+            } else if before.is_some_and(|p| p == reader || self.reaches(reader, p)) {
+                "overwritten"
+            } else {
+                "read_after_write"
+            };
             let e = self.open.entry((reader, w)).or_insert(Open {
                 first: (a, b),
                 bytes: 0,
                 read_at: now,
-                overwritten,
+                kind,
             });
             e.bytes += b - a;
-            self.readers.insert(reader);
         }
+    }
+
+    /// True when `reader` names a versioned key whose producer wrote bytes
+    /// of `[a, b)`, and their last writer `w` is no producer it names.
+    fn stale(&self, reader: u32, (a, b): (u64, u64), w: u32) -> bool {
+        let Some(keys) = self.named.get(&reader) else {
+            return false;
+        };
+        let mut covered = false;
+        for &(_, _, p) in keys {
+            let Some(p) = p else { continue };
+            if p == w {
+                return false;
+            }
+            let wrote = self.wrote.get(&p).map_or(&[][..], |v| &v[..]);
+            covered |= wrote.iter().any(|&(lo, hi)| lo < b && a < hi);
+        }
+        covered
     }
 
     /// True when `writer` is a transitive predecessor of `reader`.
@@ -542,17 +635,19 @@ impl DepCheck {
             _ => (None, None),
         };
         let mut r = std::mem::take(&mut self.report);
-        r.unordered_pairs = self.open.len() as u64;
-        r.readers = self.readers.len() as u64;
+        r.unordered_pairs = self.open.values().filter(|o| o.kind != "stale_key").count() as u64;
+        r.readers = self
+            .open
+            .iter()
+            .filter(|(_, o)| o.kind != "stale_key")
+            .map(|((reader, _), _)| *reader)
+            .collect::<HashSet<u32>>()
+            .len() as u64;
         r.nodes = self.nodes.len() as u64;
         let mut groups: BTreeMap<(&'static str, Option<u64>, Option<u64>), DepGroup> =
             BTreeMap::new();
         for ((reader, writer), o) in &self.open {
-            let kind = if o.overwritten {
-                "overwritten"
-            } else {
-                "read_after_write"
-            };
+            let kind = o.kind;
             let (_, rp) = lp(&self.nodes[*reader as usize].kind);
             let (_, wp) = lp(&self.nodes[*writer as usize].kind);
             let g = groups.entry((kind, rp, wp)).or_insert(DepGroup {
@@ -568,13 +663,21 @@ impl DepCheck {
             g.bytes += o.bytes;
             g.low = g.low.min(o.first.0);
             g.high = g.high.max(o.first.1);
-            r.unordered_bytes += o.bytes;
-            if o.overwritten {
-                r.overwritten_pairs += 1;
-                r.overwritten_bytes += o.bytes;
-            } else {
-                r.read_after_write_pairs += 1;
-                r.read_after_write_bytes += o.bytes;
+            match kind {
+                "stale_key" => {
+                    r.stale_key_pairs += 1;
+                    r.stale_key_bytes += o.bytes;
+                }
+                "overwritten" => {
+                    r.unordered_bytes += o.bytes;
+                    r.overwritten_pairs += 1;
+                    r.overwritten_bytes += o.bytes;
+                }
+                _ => {
+                    r.unordered_bytes += o.bytes;
+                    r.read_after_write_pairs += 1;
+                    r.read_after_write_bytes += o.bytes;
+                }
             }
             if r.findings.len() < KEEP {
                 let (rk, wk) = (
@@ -584,11 +687,7 @@ impl DepCheck {
                 let (rl, rp) = lp(rk);
                 let (wl, wp) = lp(wk);
                 r.findings.push(DepFinding {
-                    kind: if o.overwritten {
-                        "overwritten"
-                    } else {
-                        "read_after_write"
-                    },
+                    kind,
                     reader: what(rk),
                     reader_label: rl,
                     reader_pc: rp,

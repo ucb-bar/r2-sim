@@ -1534,7 +1534,7 @@ impl Sim {
             return self.fatal(child, None, FatalError::Dep(e));
         }
         if let Some(dc) = self.depcheck.as_mut() {
-            dc.versions_cleared(child);
+            dc.versions_cleared(child, Some(start.epoch as u64));
         }
         let n = &mut self.nus[child.0 as usize];
         n.program = Some((start.run)(ctx));

@@ -232,6 +232,68 @@ fn a_key_named_again_after_a_version_reset_waits_for_the_new_producer() {
 }
 
 #[test]
+fn a_key_of_an_earlier_epoch_reads_as_done_and_its_bytes_must_be_its_producers() {
+    // W1 writes SMEM [0, 2 KiB) in epoch 1 (version (1, 1)); after an epoch
+    // change to 2, W2 writes the same bytes (version (2, 1)) and the
+    // program waits for it. R names (1, 1): the tables find a key of an
+    // earlier epoch done and bind it to W1, but the bytes R reads are W2's
+    // (ordered before R). Reported as `stale_key`, not as unordered.
+    let n = node(Knobs::default());
+    let (w1, w2) = (copy(&n, 0, 0), copy(&n, 0x1000, 0));
+    let r = reader(
+        &n,
+        vec![ver(smem(0, 2048), (1 << nu_model::EPOCH_SHIFT) | 1)],
+    );
+    let mut sim = n.sim;
+    sim.set_check_deps(true);
+    sim.spawn(n.nu, move |ctx: NuCtx| async move {
+        ctx.set_epoch(1).await;
+        let h = ctx.invoke(w1).await;
+        ctx.wait(h.addr, h.version).await;
+        ctx.set_epoch(2).await;
+        let h = ctx.invoke(w2).await;
+        ctx.wait(h.addr, h.version).await;
+        let h = ctx.invoke(r).await;
+        ctx.wait(h.addr, h.version).await;
+    });
+    let s = sim.run();
+    let d = checked(&s);
+    assert_eq!(
+        (d.unordered_pairs, d.stale_key_pairs),
+        (0, 1),
+        "{:?}",
+        d.findings
+    );
+    let f = &d.findings[0];
+    assert_eq!(f.kind, "stale_key");
+    assert!(f.writer.starts_with("task 1 "), "{f:?}");
+}
+
+#[test]
+fn a_reader_of_its_named_version_is_not_stale() {
+    // R names version 1 and reads the bytes of its producer W1, the last
+    // writer: not stale.
+    let n = node(Knobs::default());
+    let w1 = copy(&n, 0, 0);
+    let r = reader(&n, vec![ver(smem(0, 2048), 1)]);
+    let mut sim = n.sim;
+    sim.set_check_deps(true);
+    sim.spawn(n.nu, move |ctx: NuCtx| async move {
+        ctx.invoke(w1).await;
+        let h = ctx.invoke(r).await;
+        ctx.wait(h.addr, h.version).await;
+    });
+    let s = sim.run();
+    let d = checked(&s);
+    assert_eq!(
+        (d.unordered_pairs, d.stale_key_pairs),
+        (0, 0),
+        "{:?}",
+        d.findings
+    );
+}
+
+#[test]
 fn without_the_check_there_is_no_report() {
     let n = node(Knobs::default());
     let r = reader(&n, vec![]);
