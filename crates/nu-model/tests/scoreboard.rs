@@ -945,3 +945,54 @@ fn an_unversioned_wait_on_a_versioned_range_warns() {
     unversioned_wait(&mut tb, at(1));
     assert!(tb.invoke(t(a, &[]), 0).unwrap().effects.warnings.is_empty());
 }
+
+#[test]
+fn the_tables_record_their_peaks() {
+    // Two consumers name versions not yet invoked (two pending entries);
+    // a remote waiter on a third key adds a pending entry and an inbound
+    // ref. Then the producers run: the peaks stay after the tables drain.
+    let mut tb = tables(); // pending capacity 4
+    let (a, b, c) = (r(0, 4), r(4, 4), r(8, 4));
+    tb.invoke(TaskSpec::new(r(16, 4), vec![key(a, 1)]), 0)
+        .unwrap();
+    tb.invoke(TaskSpec::new(r(20, 4), vec![key(b, 1)]), 0)
+        .unwrap();
+    let w = nu_model::Awaiter {
+        requester: NeutrinoId(1),
+        request: RequestId(0),
+    };
+    tb.register_remote(key(c, 1), w).unwrap();
+    assert_eq!((tb.pending_len(), tb.inbound_refs_len()), (3, 1));
+    let p: Vec<TaskId> = [a, b, c]
+        .iter()
+        .map(|&x| run(&mut tb, tv(x, &[])))
+        .collect();
+    assert_eq!(tb.execution_len(), 3);
+    for t in p {
+        tb.complete(t);
+    }
+    assert_eq!((tb.pending_len(), tb.inbound_refs_len()), (0, 0));
+    assert_eq!(
+        (
+            tb.pending_peak(),
+            tb.inbound_ref_peak(),
+            tb.execution_peak()
+        ),
+        (3, 1, 3)
+    );
+}
+
+#[test]
+fn the_outbound_dep_table_records_its_peak() {
+    let mut q = nu_model::OutboundDeps::new(NeutrinoId(0), 4);
+    let k = |g| key(r(g, 4), 1);
+    let m0 = q
+        .open(NeutrinoId(1), k(0), nu_model::Purpose::Wait(0))
+        .unwrap();
+    q.open(NeutrinoId(1), k(4), nu_model::Purpose::Wait(1))
+        .unwrap();
+    q.on_ack(m0.request, nu_model::AwaitAck::Done);
+    q.open(NeutrinoId(1), k(8), nu_model::Purpose::Wait(2))
+        .unwrap();
+    assert_eq!((q.open_count(), q.peak()), (2, 2));
+}

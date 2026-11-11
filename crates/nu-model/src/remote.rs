@@ -101,6 +101,7 @@ pub struct OutboundDeps {
     me: NeutrinoId,
     capacity: usize,
     reqs: Slab<Req>,
+    peak: usize,
 }
 
 impl OutboundDeps {
@@ -110,12 +111,18 @@ impl OutboundDeps {
             me,
             capacity,
             reqs: Slab::default(),
+            peak: 0,
         }
     }
 
     /// Open requests.
     pub fn open_count(&self) -> usize {
         self.reqs.len()
+    }
+
+    /// The most requests open at once.
+    pub fn peak(&self) -> usize {
+        self.peak
     }
 
     /// Total request slots.
@@ -155,6 +162,7 @@ impl OutboundDeps {
             state: ReqState::Sent,
             rejections: 0,
         });
+        self.peak = self.peak.max(self.reqs.len());
         let req = self.reqs.get_mut(id).expect("just inserted");
         req.msg.request = RequestId(id as u32);
         Ok(req.msg)

@@ -450,6 +450,14 @@ pub struct Stats {
     pub version_peak: Vec<usize>,
     /// The most inbound invoke table entries held at once, per Neutrino.
     pub inbound_invoke_peak: Vec<usize>,
+    /// The most pending table entries open at once, per Neutrino.
+    pub pending_peak: Vec<usize>,
+    /// The most execution table entries held at once, per Neutrino.
+    pub execution_peak: Vec<usize>,
+    /// The most inbound ref table entries held at once, per Neutrino.
+    pub inbound_ref_peak: Vec<usize>,
+    /// The most outbound dep table entries open at once, per Neutrino.
+    pub outbound_dep_peak: Vec<usize>,
     /// Per cached DRAM (the `cache` experiment): its counters and flushes
     /// (left out of the JSON when there is none).
     #[serde(skip_serializing_if = "Vec::is_empty")]

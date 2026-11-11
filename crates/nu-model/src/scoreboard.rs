@@ -547,6 +547,9 @@ pub struct DepTables {
     next_seq: u64,
     scoreboard_peak: usize,
     version_peak: usize,
+    pending_peak: usize,
+    execution_peak: usize,
+    inbound_ref_peak: usize,
     /// Untracked tasks that have not retired.
     untracked_len: usize,
     /// Fences (program waits on the key 0) that wait for `untracked_len`
@@ -581,6 +584,9 @@ impl DepTables {
             next_seq: 0,
             scoreboard_peak: 0,
             version_peak: 0,
+            pending_peak: 0,
+            execution_peak: 0,
+            inbound_ref_peak: 0,
             untracked_len: 0,
             fences: Vec::new(),
             epoch: 0,
@@ -637,6 +643,21 @@ impl DepTables {
     /// The most version table entries held at once.
     pub fn version_peak(&self) -> usize {
         self.version_peak
+    }
+
+    /// The most pending table entries open at once.
+    pub fn pending_peak(&self) -> usize {
+        self.pending_peak
+    }
+
+    /// The most execution table entries held at once.
+    pub fn execution_peak(&self) -> usize {
+        self.execution_peak
+    }
+
+    /// The most inbound ref table entries held at once.
+    pub fn inbound_ref_peak(&self) -> usize {
+        self.inbound_ref_peak
     }
 
     /// The version counter of base address `addr`; `None` without an
@@ -1036,6 +1057,7 @@ impl DepTables {
         self.task_mut(t).phase = Phase::Executing;
         self.scoreboard_len -= 1;
         self.execution_len += 1;
+        self.execution_peak = self.execution_peak.max(self.execution_len);
         Ok(())
     }
 
@@ -1196,6 +1218,7 @@ impl DepTables {
             waiter,
             remaining: pending.len() as u32,
         }) as u32;
+        self.inbound_ref_peak = self.inbound_ref_peak.max(self.inbound_refs.len());
         self.add_waiter(&pending, Waiter::Remote(id));
         Ok((Registration::Registered, out))
     }
@@ -1356,6 +1379,7 @@ impl DepTables {
             waiters: Vec::new(),
         }) as u32);
         self.pending_keys.insert(key, p);
+        self.pending_peak = self.pending_peak.max(self.pending.len());
         p
     }
 

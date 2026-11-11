@@ -1748,6 +1748,14 @@ impl Sim {
             .collect();
         self.stats.nodes = self.nus.iter().map(|n| n.cfg.name.clone()).collect();
         self.stats.version_peak = self.nus.iter().map(|n| n.tables.version_peak()).collect();
+        self.stats.pending_peak = self.nus.iter().map(|n| n.tables.pending_peak()).collect();
+        self.stats.execution_peak = self.nus.iter().map(|n| n.tables.execution_peak()).collect();
+        self.stats.inbound_ref_peak = self
+            .nus
+            .iter()
+            .map(|n| n.tables.inbound_ref_peak())
+            .collect();
+        self.stats.outbound_dep_peak = self.nus.iter().map(|n| n.reqs.peak()).collect();
         self.stats.tables_at_end = self.table_states();
         for n in &self.nus {
             for p in n.tables.open_pending() {
