@@ -2108,6 +2108,9 @@ impl Sim {
             }
             Request::VersionReset => {
                 self.nus[nu.0 as usize].tables.vreset_all();
+                if let Some(dc) = self.depcheck.as_mut() {
+                    dc.versions_cleared(nu);
+                }
                 let now = self.now;
                 trace!(self, t => t.entries_clear(nu, Table::Versions, now));
                 self.respond(nu, Response::Done);
@@ -2120,6 +2123,9 @@ impl Sim {
                 // An epoch change as at a program start.
                 if let Err(err) = self.nus[nu.0 as usize].tables.set_epoch(e) {
                     return self.fatal(nu, None, FatalError::Dep(err));
+                }
+                if let Some(dc) = self.depcheck.as_mut() {
+                    dc.versions_cleared(nu);
                 }
                 let now = self.now;
                 trace!(self, t => t.entries_clear(nu, Table::Versions, now));
@@ -2135,6 +2141,9 @@ impl Sim {
                         return self.vreset_remote(nu, o, addr);
                     }
                     Some(_) => {}
+                }
+                if let Some(dc) = self.depcheck.as_mut() {
+                    dc.version_reset(addr);
                 }
                 if self.nus[nu.0 as usize].tables.vreset(addr) {
                     let now = self.now;

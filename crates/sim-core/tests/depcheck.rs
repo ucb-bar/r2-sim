@@ -203,6 +203,35 @@ fn a_program_store_read_by_a_task_after_it_is_clean_and_a_load_is_checked() {
 }
 
 #[test]
+fn a_key_named_again_after_a_version_reset_waits_for_the_new_producer() {
+    // Lifetime 1: W1 writes SMEM [0, 2 KiB) (version 1); R1 reads it with
+    // the key. After a reset of the base, R2 names version 1 again before
+    // W2, the second lifetime's version 1, is invoked: the tables keep
+    // R2's key pending until W2 enters, so R2 follows W2, not W1. Without
+    // the reset generation the check bound R2 to W1 and reported W2's
+    // bytes as overwritten.
+    let n = node(Knobs::default());
+    let (w1, w2) = (copy(&n, 0, 0), copy(&n, 0x1000, 0));
+    let r1 = reader(&n, vec![ver(smem(0, 2048), 1)]);
+    let mut r2 = reader(&n, vec![ver(smem(0, 2048), 1)]);
+    r2.dst = smem(0x9000, 2048);
+    let mut sim = n.sim;
+    sim.set_check_deps(true);
+    sim.spawn(n.nu, move |ctx: NuCtx| async move {
+        ctx.invoke(w1).await;
+        let h = ctx.invoke(r1).await;
+        ctx.wait(h.addr, h.version).await;
+        ctx.vreset(SMEM).await;
+        let h = ctx.invoke(r2).await;
+        ctx.invoke(w2).await;
+        ctx.wait(h.addr, h.version).await;
+    });
+    let s = sim.run();
+    let d = checked(&s);
+    assert_eq!(d.unordered_pairs, 0, "{:?}", d.findings);
+}
+
+#[test]
 fn without_the_check_there_is_no_report() {
     let n = node(Knobs::default());
     let r = reader(&n, vec![]);

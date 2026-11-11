@@ -157,8 +157,15 @@ pub(crate) struct DepCheck {
     nodes: Vec<Node>,
     /// Task gid -> node.
     task: HashMap<u64, u32>,
-    /// (base, version) -> the producing task's node.
-    versioned: HashMap<(u64, u64), u32>,
+    /// (base, version) -> the reset generation of the base when the
+    /// producing task entered, and its node.
+    versioned: HashMap<(u64, u64), (u64, u32)>,
+    /// Base -> its reset generation: a version reset of the base (vreset,
+    /// vreset_all, an epoch change) starts its versions again, so a key of
+    /// an earlier generation names a producer only while it is in flight.
+    generation: HashMap<u64, u64>,
+    /// The bases with versioned tasks, by owner.
+    owned: HashMap<NeutrinoId, HashSet<u64>>,
     /// Base -> the entry node of its latest versioned task.
     entry: HashMap<u64, u32>,
     /// Versioned keys whose producer has not entered: the nodes to give it.
@@ -205,10 +212,19 @@ impl DepCheck {
     /// they enter).
     fn key_preds(&mut self, node: u32, key: Dep) {
         match key {
-            Dep::Versioned { addr, version } => match self.versioned.get(&(addr, version)) {
-                Some(&p) => self.nodes[node as usize].preds.push(p),
-                None => self.pending.entry((addr, version)).or_default().push(node),
-            },
+            Dep::Versioned { addr, version } => {
+                // As the tables look a key up: an in-flight producer first
+                // (also one entered before a reset), then the producers
+                // since the base's last reset; otherwise the key waits for
+                // its producer.
+                let generation = self.generation.get(&addr).copied().unwrap_or(0);
+                match self.versioned.get(&(addr, version)) {
+                    Some(&(g, p)) if g == generation || self.nodes[p as usize].done.is_none() => {
+                        self.nodes[node as usize].preds.push(p)
+                    }
+                    _ => self.pending.entry((addr, version)).or_default().push(node),
+                }
+            }
             Dep::Unversioned(a) => {
                 let covers = self.covers(a);
                 if covers.is_empty() {
@@ -289,7 +305,9 @@ impl DepCheck {
         }
         if let Some(v) = version {
             let key = (desc.dst.base, v);
-            self.versioned.insert(key, node);
+            let generation = self.generation.get(&key.0).copied().unwrap_or(0);
+            self.versioned.insert(key, (generation, node));
+            self.owned.entry(nu).or_default().insert(key.0);
             for w in self.pending.remove(&key).unwrap_or_default() {
                 self.nodes[w as usize].preds.push(node);
             }
@@ -310,6 +328,19 @@ impl DepCheck {
                     i += 1;
                 }
             }
+        }
+    }
+
+    /// The version entry of `base` was reset at its owner.
+    pub fn version_reset(&mut self, base: u64) {
+        *self.generation.entry(base).or_default() += 1;
+    }
+
+    /// The version table of `nu` was cleared (vreset_all, an epoch change
+    /// or a program start).
+    pub fn versions_cleared(&mut self, nu: NeutrinoId) {
+        for b in self.owned.get(&nu).cloned().unwrap_or_default() {
+            self.version_reset(b);
         }
     }
 

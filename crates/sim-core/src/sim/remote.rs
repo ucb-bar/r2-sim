@@ -1454,6 +1454,9 @@ impl Sim {
                     // candidate for a warning at the end); needs no other
                     // resource.
                     let freed = self.nus[nu.0 as usize].tables.vreset(addr);
+                    if let Some(dc) = self.depcheck.as_mut() {
+                        dc.version_reset(addr);
+                    }
                     moved = true;
                     let now = self.now;
                     if freed {
@@ -1529,6 +1532,9 @@ impl Sim {
         // and sets its epoch.
         if let Err(e) = n.tables.set_epoch(start.epoch as u64) {
             return self.fatal(child, None, FatalError::Dep(e));
+        }
+        if let Some(dc) = self.depcheck.as_mut() {
+            dc.versions_cleared(child);
         }
         let n = &mut self.nus[child.0 as usize];
         n.program = Some((start.run)(ctx));
