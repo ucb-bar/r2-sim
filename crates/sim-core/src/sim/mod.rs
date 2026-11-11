@@ -197,6 +197,8 @@ struct Neutrino {
     op: Option<Request>,
     /// The cycle the program made the request in `op`.
     op_call: Cycle,
+    /// The end of the charge of `op` (the program is busy until then).
+    op_end: Cycle,
     /// The program's last call and the key of a wait (a deadlock report).
     call: (&'static str, Option<Dep>),
     /// Invoke and spawn calls of the program so far (their numbers,
@@ -1046,6 +1048,7 @@ impl Sim {
             mb: Rc::new(RefCell::new(Mailbox::default())),
             op: None,
             op_call: 0,
+            op_end: 0,
             call: ("", None),
             calls: 0,
             prog_name: "",
@@ -1933,6 +1936,7 @@ impl Sim {
         n.call = (req.name(), req.key());
         n.op = Some(req);
         n.op_call = self.now;
+        n.op_end = end;
         n.state = ProgState::Busy;
         self.queue.push(end, Event::NuExec(nu));
     }

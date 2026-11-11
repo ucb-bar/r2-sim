@@ -4,8 +4,8 @@
 //! its DMA engine writes; `n` SMs wait for it, and the root's inbound
 //! reference table holds `refs` of them, so the others are rejected and
 //! resend. The detector must not stop such a run while a message that is
-//! not a resend waits behind the resends, or while a task is between its
-//! end and its completion.
+//! not a resend waits behind the resends, while a task is between its
+//! end and its completion, or while a program is busy with a long charge.
 
 use nu_model::Range;
 use sim_core::{build_config, Built, Descriptor, NuCtx, ProfileRegistry, Stats};
@@ -68,6 +68,12 @@ device:
 /// The root copies `bytes` within its HBM; every SM waits for version 1 of
 /// the copy's destination.
 fn run(b: Built, n: u32, bytes: u64) -> Stats {
+    run_after(b, n, bytes, 0)
+}
+
+/// As `run`, but the root first charges `charge` cycles of its own
+/// instructions.
+fn run_after(b: Built, n: u32, bytes: u64, charge: u64) -> Stats {
     let root = b.nu("root");
     let hbm = b.memory("root.hbm").base;
     let copy = Descriptor::dma(
@@ -80,6 +86,9 @@ fn run(b: Built, n: u32, bytes: u64) -> Stats {
     let sms: Vec<_> = (0..n).map(|i| b.nu(&format!("root.gpc0.sm{i}"))).collect();
     let mut sim = b.sim;
     sim.spawn(root, move |ctx: NuCtx| async move {
+        if charge > 0 {
+            ctx.cycles(charge).await;
+        }
         ctx.invoke(copy).await;
     });
     for nu in sms {
@@ -111,6 +120,18 @@ fn a_message_behind_resends_is_progress() {
     // the moves of messages that are not resends, the detector stopped
     // this run at cycle 587.)
     let s = run(config(8, 2, 1, 1, 200), 8, 16 << 10);
+    assert_eq!(s.fatal, None);
+    assert!(s.rejects > 0);
+}
+
+#[test]
+fn a_program_busy_with_a_long_charge_is_not_a_deadlock() {
+    // Two SMs, one inbound reference: the second SM resends its Await
+    // while the root charges 2,000 cycles of instructions before it issues
+    // the copy, longer than the detector's window of 300 cycles. Nothing
+    // but resends moves during the charge. (Without the busy program as
+    // progress, the detector stopped this run at cycle 414.)
+    let s = run_after(config(2, 64, 1, 1, 300), 2, 4 << 10, 2_000);
     assert_eq!(s.fatal, None);
     assert!(s.rejects > 0);
 }

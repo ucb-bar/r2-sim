@@ -1224,8 +1224,9 @@ impl Sim {
     /// No issue, no completion and no message moved for the detector's
     /// cycles (a resend moving counts only when a message that is not a
     /// resend waits behind it), no PE runs, no task is between its end and
-    /// its completion or on an instruction DMA, and no program sleeps until
-    /// a later cycle.
+    /// its completion or on an instruction DMA, and no program is busy
+    /// until a later cycle (with its own instructions, a call's cost or a
+    /// sleep).
     fn deadlocked(&self) -> bool {
         let idle = self.now.saturating_sub(self.last_progress);
         idle > self.livelock
@@ -1235,7 +1236,7 @@ impl Sim {
             && !self
                 .nus
                 .iter()
-                .any(|n| matches!(n.op, Some(Request::Until(t)) if t > self.now))
+                .any(|n| matches!(n.state, ProgState::Busy) && n.op_end > self.now)
     }
 
     /// Stops the run as a deadlock with every table and every non-empty
