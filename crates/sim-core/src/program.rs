@@ -176,6 +176,9 @@ pub(crate) struct Mailbox {
     /// The program of a `Spawn` request.
     pub spawn: Option<StartFn>,
     pub response: Option<Response>,
+    /// The program's cost scope (an RV program's CSR 0x8C3): while set,
+    /// its calls cost nothing on the scalar core.
+    pub cost_free: bool,
 }
 
 /// The memories of a Neutrino's scalar core, held in the control plane
@@ -282,6 +285,15 @@ impl NuCtx {
             core,
             epoch: Rc::new(Cell::new(epoch)),
         }
+    }
+
+    /// Sets or clears the cost scope: while it is set, the program's calls
+    /// (invoke, wait, version and the others, and loads and stores outside
+    /// the core) cost nothing on the scalar core. Their effects are as
+    /// usual. [`NuCtx::cycles`] stays charged: the program charges its own
+    /// instructions.
+    pub fn set_cost_free(&self, on: bool) {
+        self.mb.borrow_mut().cost_free = on;
     }
 
     /// The epoch of the Neutrino: the one its program started with, or the

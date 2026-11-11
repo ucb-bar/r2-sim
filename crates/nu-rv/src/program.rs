@@ -421,6 +421,9 @@ impl RvProgram {
                 };
                 batch(&mut hart, &mut bus, &costs, &mut cycles, self.limit)
             };
+            // The cost scope (CSR 0x8C3) as the batch left it: the calls
+            // that follow are free while it is set.
+            ctx.set_cost_free(hart.cost_free);
             if cycles > 0 {
                 ctx.cycles(cycles).await;
             }

@@ -1903,6 +1903,13 @@ impl Sim {
             Request::Mark(_) | Request::CacheFlush | Request::Until(_) => 0,
             Request::Fail(_) => unreachable!("a failure stops the run before its cost"),
         };
+        // In the program's cost scope its calls cost nothing; `Cycles` are
+        // its instructions, which it charges itself.
+        let (desc, cost) = if n.mb.borrow().cost_free && !matches!(req, Request::Cycles(_)) {
+            (0, 0)
+        } else {
+            (desc, cost)
+        };
         // An invoke's cost is its task's (trace-raw 1.6), named by the
         // call's number until the task has a gid.
         let who = match &req {
