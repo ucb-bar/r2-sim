@@ -423,20 +423,59 @@ fn a_reused_version_in_flight_is_an_error() {
     );
 }
 
-#[test]
-fn same_base_different_bound_is_an_error() {
+/// A versioned range at granule 0 of `old` granules is in flight; its base
+/// is rebound to `new` granules. The new task takes version 2, and the
+/// keys of both ranges resolve to their own producers.
+fn rebind_with_the_old_version_in_flight(old: Range, new: Range) {
+    assert_eq!(old.base, new.base);
     let mut tb = tables();
-    run(&mut tb, tv(r(0, 4), &[]));
-    assert_eq!(
-        tb.invoke(tv(r(0, 2), &[]), 0).unwrap_err(),
-        DepError::BaseConflict {
-            base: 0,
-            bound: 4 * G,
-            new_bound: 2 * G,
-            mask: nu_model::FULL_MASK,
-            new_mask: nu_model::FULL_MASK,
-        }
-    );
+    let p1 = tb.invoke(tv(old, &[]), 0).unwrap();
+    assert_eq!(p1.version, Some(1));
+    tb.issue(p1.task).unwrap();
+    let p2 = tb.invoke(tv(new, &[]), 0).unwrap();
+    assert_eq!(p2.version, Some(2), "the rebind keeps the counter");
+    tb.issue(p2.task).unwrap();
+    assert_eq!(tb.versions_len(), 1, "one entry per base");
+    // Consumers of the old key, the new key and the next one.
+    let c1 = tb
+        .invoke(TaskSpec::new(r(8, 1), vec![key(old, 1)]), 0)
+        .unwrap();
+    let c2 = tb
+        .invoke(TaskSpec::new(r(9, 1), vec![key(new, 2)]), 0)
+        .unwrap();
+    let c3 = tb
+        .invoke(TaskSpec::new(r(10, 1), vec![key(new, 3)]), 0)
+        .unwrap();
+    for c in [&c1, &c2, &c3] {
+        assert_eq!(tb.depcount(c.task), Some(1));
+    }
+    assert_eq!(tb.pending_len(), 1, "(base, 3) waits for its producer");
+    // The old producer wakes only the old key's consumer, and the new one
+    // only the new key's.
+    assert_eq!(tb.complete(p1.task).ready, vec![c1.task]);
+    assert_eq!(tb.complete(p2.task).ready, vec![c2.task]);
+    // Both versions are done by the counter now.
+    for v in [1, 2] {
+        let c = tb
+            .invoke(TaskSpec::new(r(11, 1), vec![key(old, v)]), 0)
+            .unwrap();
+        assert!(c.ready);
+    }
+    // The next rebind (back to the old bound) adopts (base, 3).
+    let p3 = tb.invoke(tv(old, &[]), 0).unwrap();
+    assert_eq!(p3.version, Some(3));
+    tb.issue(p3.task).unwrap();
+    assert_eq!(tb.complete(p3.task).ready, vec![c3.task]);
+}
+
+#[test]
+fn a_rebind_to_a_larger_bound_takes_the_next_version() {
+    rebind_with_the_old_version_in_flight(r(0, 2), r(0, 4));
+}
+
+#[test]
+fn a_rebind_to_a_smaller_bound_takes_the_next_version() {
+    rebind_with_the_old_version_in_flight(r(0, 4), r(0, 2));
 }
 
 #[test]
@@ -565,21 +604,14 @@ fn adoption_and_supersede_follow_the_mask() {
 }
 
 #[test]
-fn one_base_one_bound_and_one_mask() {
+fn a_rebind_to_another_mask_takes_the_next_version() {
     let mut tb = tables();
     run(&mut tb, tv(r(0, 4), &[]));
-    assert_eq!(
-        tb.invoke(tv(r(0, 4), &[]).with_mask(0b10), 0).unwrap_err(),
-        DepError::BaseConflict {
-            base: 0,
-            bound: 4 * G,
-            new_bound: 4 * G,
-            mask: nu_model::FULL_MASK,
-            new_mask: 0b10,
-        }
-    );
+    let p = tb.invoke(tv(r(0, 4), &[]).with_mask(0b10), 0).unwrap();
+    assert_eq!(p.version, Some(2));
     // A mask that holds the whole span is the plain range.
-    tb.invoke(tv(r(0, 4), &[]).with_mask(0b11), 0).unwrap();
+    let p = tb.invoke(tv(r(0, 4), &[]).with_mask(0b11), 0).unwrap();
+    assert_eq!(p.version, Some(3));
 }
 
 #[test]

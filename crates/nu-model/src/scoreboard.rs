@@ -259,20 +259,6 @@ pub enum DepError {
         /// The `dst` of the invoked task.
         dst: Range,
     },
-    /// Two live versioned ranges share a base address with a different
-    /// bound or mask.
-    BaseConflict {
-        /// The shared base address.
-        base: u64,
-        /// The bound on record.
-        bound: u64,
-        /// The bound of the new range.
-        new_bound: u64,
-        /// The mask on record.
-        mask: u32,
-        /// The mask of the new range.
-        new_mask: u32,
-    },
     /// The version an invoke gets is still held by a task in the tables
     /// (the range was released while its producer was in flight, then
     /// reused).
@@ -476,14 +462,13 @@ struct PendingEntry {
     waiters: Vec<Waiter>,
 }
 
-/// One versioned base address: the version counter. The bound and mask of
-/// the range are a simulator check (two live ranges with one base and a
-/// different bound or mask are a software error); they are not hardware
-/// state.
+/// One versioned base address: the version counter. The entry is keyed by
+/// the base only: a versioned invoke of the base with another bound or
+/// mask rebinds the base and takes the next version (2026-11-12), so the
+/// keys of the old and the new range stay distinct.
 #[derive(Debug, Clone, Copy)]
 struct VersionEntry {
     counter: u64,
-    bound: Option<(u64, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -830,18 +815,10 @@ impl DepTables {
             return Ok(None);
         }
         let addr = spec.dst.base;
-        let mask = spec.dst().canonical_mask(self.cfg.granule);
+        // A known base takes its next version whatever its bound and mask
+        // (a rebind keeps the counter).
         let v = match self.versions.get(&addr) {
             Some(e) => {
-                if let Some((bound, m)) = e.bound.filter(|b| *b != (spec.dst.bound, mask)) {
-                    return Err(DepError::BaseConflict {
-                        base: addr,
-                        bound,
-                        new_bound: spec.dst.bound,
-                        mask: m,
-                        new_mask: mask,
-                    });
-                }
                 if e.counter & COUNT_MASK == COUNT_MASK {
                     return Err(DepError::VersionOverflow {
                         addr,
@@ -970,14 +947,8 @@ impl DepTables {
         self.untracked_len += spec.untracked as usize;
         self.scoreboard_peak = self.scoreboard_peak.max(self.scoreboard_len);
         if let Some(v) = version {
-            let mask = spec.dst().canonical_mask(self.cfg.granule);
-            self.versions.insert(
-                spec.dst.base,
-                VersionEntry {
-                    counter: v,
-                    bound: Some((spec.dst.bound, mask)),
-                },
-            );
+            self.versions
+                .insert(spec.dst.base, VersionEntry { counter: v });
             self.version_peak = self.version_peak.max(self.versions.len());
             self.version_bases.insert(spec.dst.base);
             self.in_flight.insert((spec.dst.base, v), task);
@@ -1091,13 +1062,7 @@ impl DepTables {
             Some(e) => e.counter = v,
             None if full => return Err(DepError::VersionsFull),
             None => {
-                self.versions.insert(
-                    addr,
-                    VersionEntry {
-                        counter: v,
-                        bound: None,
-                    },
-                );
+                self.versions.insert(addr, VersionEntry { counter: v });
                 self.version_peak = self.version_peak.max(self.versions.len());
                 self.version_bases.insert(addr);
             }

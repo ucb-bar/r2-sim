@@ -293,6 +293,42 @@ fn a_reader_of_its_named_version_is_not_stale() {
     );
 }
 
+/// W1 copies `first` bytes and W2 then `second` bytes into SMEM 0 (one
+/// base, two bounds: a rebind, versions 1 and 2); R reads SMEM [0, 2 KiB)
+/// naming the versions `named`. The check's report.
+fn rebind_case(first: u64, second: u64, named: &[u64]) -> DepCheckReport {
+    let n = node(Knobs::default());
+    let (w1, w2) = (n.dma(0, 0, first), n.dma(0x1000, 0, second));
+    let r = reader(&n, named.iter().map(|&v| ver(smem(0, 2048), v)).collect());
+    let mut sim = n.sim;
+    sim.set_check_deps(true);
+    sim.spawn(n.nu, move |ctx: NuCtx| async move {
+        let h1 = ctx.invoke(w1).await;
+        let h2 = ctx.invoke(w2).await;
+        assert_eq!((h1.version, h2.version), (1, 2));
+        let h = ctx.invoke(r).await;
+        ctx.wait(h.addr, h.version).await;
+    });
+    let s = sim.run();
+    checked(&s).clone()
+}
+
+#[test]
+fn a_rebind_is_not_a_reset_generation() {
+    // Larger: W2 (2 KiB) wrote every byte R reads, so its key is enough.
+    assert_eq!(rebind_case(1024, 2048, &[2]).unordered_pairs, 0);
+    // Smaller: W1 is still the last writer of [1 KiB, 2 KiB); its key (of
+    // the old bound) orders it, and without it the read is reported.
+    assert_eq!(rebind_case(2048, 1024, &[1, 2]).unordered_pairs, 0);
+    let d = rebind_case(2048, 1024, &[2]);
+    assert_eq!((d.read_after_write_pairs, d.overwritten_pairs), (1, 0));
+    assert!(
+        d.findings[0].writer.starts_with("task 0 "),
+        "{:?}",
+        d.findings[0]
+    );
+}
+
 #[test]
 fn without_the_check_there_is_no_report() {
     let n = node(Knobs::default());

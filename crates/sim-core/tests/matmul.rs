@@ -199,31 +199,25 @@ fn join_fans_in() {
 }
 
 #[test]
-fn same_base_different_bound_is_fatal() {
-    // Two live versioned ranges at one base address with different bounds
-    // are a software error (Neutrino spec Section 7.2, Rule N7.3).
+fn a_base_rebound_while_its_version_is_in_flight_takes_the_next_version() {
+    // A versioned range at one base with another bound rebinds the base
+    // (2026-11-12): 8 KiB then 4 KiB at SMEM 0, the first still in flight
+    // at the second invoke. The second takes version 2, and both keys
+    // resolve.
     let n = node(Knobs::default());
     let (d1, d2) = (n.dma(0, 0, KB8), n.dma(0, 0, 4096));
     let mut sim = n.sim;
     sim.spawn(n.nu, move |ctx: sim_core::NuCtx| async move {
-        ctx.invoke(d1).await;
-        ctx.invoke(d2).await;
-        unreachable!("the run stops at the second invoke");
+        let h1 = ctx.invoke(d1).await;
+        let h2 = ctx.invoke(d2).await;
+        assert_eq!((h1.version, h2.version), (1, 2));
+        ctx.wait(h1.addr, h1.version).await;
+        ctx.wait(h2.addr, h2.version).await;
     });
     let s = sim.run();
-    let f = s.fatal.expect("fatal");
-    // invoke [0, 8), invoke [8, 16): the error at 16.
-    assert_eq!((f.time, f.nu), (16, n.nu));
-    assert_eq!(
-        f.error,
-        FatalError::Dep(DepError::BaseConflict {
-            base: smem(0, 1).base,
-            bound: smem(0, KB8).bound,
-            new_bound: smem(0, 4096).bound,
-            mask: nu_model::FULL_MASK,
-            new_mask: nu_model::FULL_MASK,
-        })
-    );
+    assert_eq!(s.fatal, None);
+    assert!(s.unfinished.is_empty());
+    assert_eq!(s.version_peak, vec![1]);
 }
 
 #[test]
@@ -374,14 +368,16 @@ fn version_and_vreset_reset_the_counter() {
 /// Two bases of the SMEM, each written with one bound and then with
 /// another: A at offset 0 (8 KiB, then 16 KiB) and B at 32 KiB (16 KiB,
 /// then 8 KiB). Between the two writes the program waits for both and
-/// resets the bases in `resets`. The fatal error of the run, if any.
-fn rebound(resets: &'static [u64]) -> Option<sim_core::Fatal> {
+/// resets the bases in `resets`. The versions of the second writes.
+fn rebound(resets: &'static [u64]) -> Vec<u64> {
     let n = node(Knobs {
         dma_latency: 0,
         ..Knobs::default()
     });
     let first = [n.dma(0, 0, KB8), n.dma(0, 4 * KB8, 2 * KB8)];
     let second = [n.dma(0, 0, 2 * KB8), n.dma(0, 4 * KB8, KB8)];
+    let versions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let out = versions.clone();
     let mut sim = n.sim;
     sim.spawn(n.nu, move |ctx: sim_core::NuCtx| async move {
         for d in first {
@@ -393,37 +389,22 @@ fn rebound(resets: &'static [u64]) -> Option<sim_core::Fatal> {
         }
         for d in second {
             let h = ctx.invoke(d).await;
-            assert_eq!(h.version, 1, "a reset base starts again");
+            out.borrow_mut().push(h.version);
             ctx.wait(h.addr, h.version).await;
         }
     });
-    sim.run().fatal
+    assert_eq!(sim.run().fatal, None);
+    versions.take()
 }
 
 #[test]
 fn a_vreset_frees_the_entry_of_its_own_base_only() {
-    // Both bases reset: the second writes take their new bounds.
-    assert_eq!(rebound(&[0, 4 * KB8]), None);
-    // A reset only: B's entry keeps its bound, and its second write stops
-    // the run (the case of a program that resets one of its bases).
-    let f = rebound(&[0]).expect("fatal");
-    let b = smem(4 * KB8, 2 * KB8);
-    assert_eq!(
-        f.error,
-        FatalError::Dep(DepError::BaseConflict {
-            base: b.base,
-            bound: b.bound,
-            new_bound: b.base + KB8,
-            mask: u32::MAX,
-            new_mask: u32::MAX,
-        })
-    );
-    // No reset: A's second write stops the run first.
-    let f = rebound(&[]).expect("fatal");
-    assert!(
-        matches!(f.error, FatalError::Dep(DepError::BaseConflict { base, .. }) if base == common::SMEM),
-        "{f:?}"
-    );
+    // Both bases reset: both start again.
+    assert_eq!(rebound(&[0, 4 * KB8]), vec![1, 1]);
+    // A reset only: B keeps its counter across the rebind.
+    assert_eq!(rebound(&[0]), vec![1, 2]);
+    // No reset: both rebind and take their next version.
+    assert_eq!(rebound(&[]), vec![2, 2]);
 }
 
 #[test]
