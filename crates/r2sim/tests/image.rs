@@ -98,8 +98,8 @@ fn every_kind_of_entry_loads_and_reads_back() {
     )
     .unwrap();
     std::fs::write(d.join("raw.bin"), b"raw bytes").unwrap();
-    // gpc1's HBM is at 2 << 36.
-    let hbm1 = 2u64 << 36;
+    // gpc1's HBM is at 2^38 | 2 << 36.
+    let hbm1 = (1u64 << 38) | (2 << 36);
     std::fs::write(d.join("k.elf"), elf64(hbm1 + 0x100, b"segment", 16)).unwrap();
     let out = run(
         &d,
@@ -221,7 +221,7 @@ bin = "args.bin"
     let args: Value = serde_json::from_str(meta["args"].as_str().unwrap()).unwrap();
     // gpc0's data scratch: its prefix 1 << 36 plus the end of its
     // sync-only range, 0x1f1000000.
-    assert_eq!(args["addr"], "0x11f1000100");
+    assert_eq!(args["addr"], "0x51f1000100");
 }
 
 #[test]

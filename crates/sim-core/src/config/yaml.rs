@@ -110,7 +110,11 @@
 //!
 //! Addressing: an address is [field 1] .. [field n] [offset]. A child's
 //! field value is its index among its parent's children plus one; value 0
-//! at a level is the parent's own space. Scratch, dram and sync ranges are
+//! at a level is the parent's own space. With `address.root_bits` R the
+//! root's own space is `[0, 2^R)` and every other node's is `2^R` or its
+//! fields over `offset_bits` (the fields and the offset fit in R bits). A
+//! configuration whose addresses need more granule bits than a key holds
+//! ([`crate::abi::KEY_ADDR_BITS`]) is an error. Scratch, dram and sync ranges are
 //! offsets inside the node's own space; cache ranges are global. A node
 //! owns its scratch, dram and sync ranges. Ownership and blocks are
 //! address sets (Neutrino spec Section 2.2): a range that is not a power-of-two size
@@ -546,6 +550,11 @@ fn default_msg_bytes() -> u64 {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AddrSec {
+    /// The root's own space `[0, 2^root_bits)`; the other nodes' spaces
+    /// then lie in `[2^root_bits, 2^(root_bits + 1))`. Without it every
+    /// node's space, the root's too, is its field values over
+    /// `offset_bits`.
+    root_bits: Option<u32>,
     #[serde(default)]
     fields: Vec<FieldSec>,
     offset_bits: u32,
@@ -988,6 +997,9 @@ pub struct Built {
     memories: HashMap<String, Range>,
     sync_only: HashMap<NeutrinoId, Range>,
     own: Vec<Range>,
+    /// The base of the non-root nodes' spaces: `2^root_bits`, or 0
+    /// without a root span.
+    node_base: u64,
 }
 
 impl Built {
@@ -1040,6 +1052,13 @@ impl Built {
     /// The node's own address space (its prefix).
     pub fn own_space(&self, nu: NeutrinoId) -> Range {
         self.own[nu.0 as usize]
+    }
+
+    /// The base of the spaces of the nodes other than the root: the
+    /// address bit above the root's span (`root_bits`), or 0 without one.
+    /// A non-root node's prefix is this base or its address fields.
+    pub fn node_base(&self) -> u64 {
+        self.node_base
     }
 
     /// The name of a resource of the built simulation.
@@ -1163,9 +1182,7 @@ impl Builder {
         let g = &file.global;
         let total_bits =
             g.address.offset_bits + g.address.fields.iter().map(|f| f.bits).sum::<u32>();
-        if total_bits > 64 {
-            return err("address fields and offset exceed 64 bits");
-        }
+        check_address(&g.address, total_bits, g.neutrino_granule)?;
         let mut sim = Sim::new(profiles);
         sim.set_msg_bytes(g.msg_bytes);
         sim.set_msg_latency(g.msg_latency);
@@ -1202,6 +1219,7 @@ impl Builder {
             }
         }
         let clock_ghz = g.clock_ghz.unwrap_or(1.0);
+        let node_base = g.address.root_bits.map_or(0, |r| 1u64 << r);
         Ok(Self {
             file,
             total_bits,
@@ -1216,6 +1234,7 @@ impl Builder {
                 memories: HashMap::new(),
                 sync_only: HashMap::new(),
                 own: Vec::new(),
+                node_base,
             },
             buses: HashMap::new(),
             mems: Vec::new(),
@@ -1456,7 +1475,8 @@ impl Builder {
             Some((_, p)) => format!("{p}.{}", sec.name),
         };
         let ppath = parent.map(|p| p.1.as_str());
-        // Own space: the node's field values, zero below.
+        // Own space: the node's field values, zero below; above the
+        // root's space when the root has its own span.
         let mut base = 0u64;
         let mut shift = self.total_bits;
         for (l, f) in af.fields.iter().enumerate() {
@@ -1465,7 +1485,12 @@ impl Builder {
                 base |= v << shift;
             }
         }
-        let own = Range::from_len(base, 1u64 << af.offset_bits);
+        let own = match af.root_bits {
+            Some(r) if parent.is_none() => Range::from_len(0, 1u64 << r),
+            Some(r) => Range::from_len(1u64 << r | base, 1u64 << af.offset_bits),
+            None => Range::from_len(base, 1u64 << af.offset_bits),
+        };
+        let base = own.base;
         if sec.fidelity {
             return err(format!(
                 "{path}: the key fidelity was removed; the section functional selects the backends"
@@ -2458,6 +2483,38 @@ fn check_bursts(sim: &Sim) -> Vec<String> {
 /// least one invoke into its inbound invoke table, admits one into its
 /// scoreboard (execution table above the issue headroom), and every
 /// requester can hold one in its outbound invoke table.
+/// Checks the address map: the fields and the offset of `total_bits`
+/// fit in 64 bits and, with a root span, above it; a key holds the granule
+/// address of every global address ([`crate::abi::KEY_ADDR_BITS`]).
+fn check_address(af: &AddrSec, total_bits: u32, granule: u64) -> Result<(), ConfigError> {
+    if total_bits > 64 {
+        return err("address fields and offset exceed 64 bits");
+    }
+    let bits = match af.root_bits {
+        Some(r) if total_bits > r => {
+            return err(format!(
+                "the node spaces (fields and offset_bits, {total_bits} bits) overlap \
+                 the root's: root_bits {r}"
+            ))
+        }
+        Some(r) if r >= 64 => return err(format!("root_bits {r} leaves no address bit above it")),
+        Some(r) => r + 1,
+        None => total_bits,
+    };
+    if !granule.is_power_of_two() {
+        return err(format!("neutrino_granule {granule} is not a power of two"));
+    }
+    let key_bits = bits.saturating_sub(granule.trailing_zeros());
+    if key_bits > crate::abi::KEY_ADDR_BITS {
+        return err(format!(
+            "addresses of {bits} bits in granules of {granule} bytes need {key_bits} bits \
+             in a key, which has {}",
+            crate::abi::KEY_ADDR_BITS
+        ));
+    }
+    Ok(())
+}
+
 fn check_tables(nus: &[TableSizes]) -> Result<(), ConfigError> {
     for t in nus {
         if t.inbound < 1 || t.outbound < 1 {

@@ -64,13 +64,16 @@
 # and the far latency in the model. Added only if GB200 measurements or the
 # kernels show that it matters.
 #
-# Own spaces: offset_bits 39 (512 GiB per node); fields gpc:4, sm:5.
+# Own spaces in 40 bits (a key holds 31 bits of 512-byte granule address):
+# the root's is [0, 2^39) (root_bits 39); every other node's is 2^29 bytes
+# (offset_bits 29; fields gpc:4, sm:5) in [2^39, 2^40).
 #   root          L2 linear at 128 MiB (126 MiB), physical at 4 GiB (die 0's
 #                 63 MiB, then die 1's); sync at 0x1F0000000; HBM linear at
 #                 32 GiB (186 GiB), physical at 256 GiB (die 0's 93 GiB,
 #                 then die 1's)
-#   gpc g         (g + 1) << 44: its sync space
-#   gpc g, SM s   ((g + 1) << 44) | ((s + 1) << 39): its SMEM, tmem and sync
+#   gpc g         2^39 | (g + 1) << 34: its sync space at 0x10000000
+#   gpc g, SM s   2^39 | (g + 1) << 34 | (s + 1) << 29: its SMEM, tmem, and
+#                 its sync space at 0x10000000
 
 global:
   neutrino_granule: 512
@@ -79,8 +82,9 @@ global:
   flow: readyvalid
   hop_queue: 4             # messages per hop stage and class (decided 2026-11-09: one message per hop made a Resolve fan-out queue)
   address:
+    root_bits: 39
     fields: [{name: gpc, bits: 4}, {name: sm, bits: 5}]
-    offset_bits: 39
+    offset_bits: 29
 
 device:
   name: root

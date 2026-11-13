@@ -24,7 +24,7 @@ fabric:
      inflight_bytes: 97100, inflight_hold: round_trip, inflight_tail: 43}
   - {name: clcbus_to_cbus, topology: link, from: $this.clcbus, to: $parent.cbus, bw_bytes: 64, latency: 54, control: true}
 memory:
-  - {name: sync, type: sync, addr: [[0x1F0000000, 0x1F1000000]]}
+  - {name: sync, type: sync, addr: [[0x10000000, 0x11000000]]}
 neutrino: {scoreboard: 128, pending: 256, execution: 256, versions: 256, inbound_refs: 128, inbound_invokes: 64, outbound_deps: 128, outbound_invokes: 32}
 children:
   - {name: sm0, config: rtx6000-sm.yaml}

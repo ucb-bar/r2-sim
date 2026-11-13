@@ -62,13 +62,13 @@ fn the_pe_order_is_by_increasing_pe_id() {
 }
 
 #[test]
-fn the_key_bits_are_the_address_bits_less_the_granule_shift() {
-    // 2p-smem.yaml: the highest own space is gpc1's sm3, (2 << 36) | (4 << 33)
-    // plus 8 GiB: 38 bits; granule 512 B.
+fn a_key_has_32_bits_of_granule_address() {
+    // 2p-smem.yaml: addresses of 39 bits (root_bits 38), granule 512 B: 30
+    // bits of granule address, in the 32 of a key.
     let abi = Abi::new(&two_p());
-    assert_eq!((abi.granule_shift, abi.key_bits), (9, 29));
+    assert_eq!((abi.granule_shift, abi.key_bits), (9, 32));
     assert_eq!(
-        abi.dep((3 << 29) | (0x10_0000_0000 >> 9)),
+        abi.dep((3 << 32) | (0x10_0000_0000 >> 9)),
         Dep::Versioned {
             addr: 0x10_0000_0000,
             version: 3

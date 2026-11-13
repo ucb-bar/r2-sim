@@ -14,10 +14,11 @@
 # SMs, sm.yaml), addressed root.gpc1.sm2. Data buses carry DMA chunks,
 # loads and stores; control buses carry the protocol messages.
 #
-# Own spaces (offset_bits 33 = 8 GiB per node; fields gpc:2, sm:3):
-#   root          0x00_0000_0000   the device sync space
-#   gpc g         (g + 1) << 36    its HBM slice and its sync space
-#   gpc g, SM s   ((g + 1) << 36) | ((s + 1) << 33)
+# Own spaces in 39 bits: the root's is [0, 2^38) (root_bits 38); every other
+# node's is 8 GiB (offset_bits 33; fields gpc:2, sm:3) in [2^38, 2^39):
+#   root          0x00_0000_0000           the device sync space
+#   gpc g         2^38 | (g + 1) << 36     its HBM slice and its sync space
+#   gpc g, SM s   2^38 | (g + 1) << 36 | (s + 1) << 33
 
 global:
   neutrino_granule: 512    # range alignment (Neutrino spec Section 2.3)
@@ -26,6 +27,7 @@ global:
   flow: readyvalid         # ready/valid channels (Neutrino spec Section 9.2)
   hop_queue: 1             # messages per hop stage and class (a pipeline register)
   address:
+    root_bits: 38
     fields: [{name: gpc, bits: 2}, {name: sm, bits: 3}]
     offset_bits: 33
 

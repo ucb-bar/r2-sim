@@ -12,9 +12,9 @@ use sim_core::OpcodeId;
 const SCRATCH: u64 = 0x1_F100_0000;
 /// The root's sync-only range.
 const SYNC: u64 = 0x1_F000_0000;
-/// gpc0's HBM and sm0's SMEM.
-const HBM: u64 = 0x10_0000_0000;
-const SMEM: u64 = 0x12_0000_0000;
+/// gpc0's HBM and sm0's SMEM (above the root's space, 2^38).
+const HBM: u64 = 0x50_0000_0000;
+const SMEM: u64 = 0x52_0000_0000;
 
 fn u64_at(s: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(s[o..o + 8].try_into().unwrap())
@@ -199,7 +199,7 @@ fn the_errors_name_the_node_and_the_pc() {
         (
             vec![k(rv::A0, 0), rv::invoke(rv::A0, rv::A0)],
             vec![HBM],
-            "root: pc 0x8: descriptor at 0x1000000000 outside the own data scratch",
+            "root: pc 0x8: descriptor at 0x5000000000 outside the own data scratch",
         ),
     ];
     for (code, consts, want) in cases {
@@ -287,6 +287,6 @@ fn an_image_of_abi_version_1_is_an_error_that_names_the_version() {
     let r = common::run(&m, &[]);
     assert_eq!(
         common::fatal(&r),
-        "root: the program test has ABI version 1; r2-sim runs ABI version 3"
+        "root: the program test has ABI version 1; r2-sim runs ABI version 4"
     );
 }

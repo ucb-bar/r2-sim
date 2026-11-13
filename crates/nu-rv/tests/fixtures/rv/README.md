@@ -5,10 +5,11 @@ the IMEM of the root node, for `r2sim run --config CONFIG --program rv
 --image NAME.toml`. `hello.bin`, `three-level.bin` and `probe2.bin` run on
 configs/2p-smem.yaml, and `encoder.bin` runs on configs/2p.yaml. The
 golden check (`tools/golden.sh`) runs hello, three-level and the encoder.
-The images have ABI version 3: they were built by the r2-toolchain at its
-ABI version 3 (`r2-build --config CONFIG` in a copy of the example).
+The images have ABI version 4 (keys with 32 bits of granule address): they
+were built by the r2-toolchain at its ABI version 4 (`r2-build --config
+CONFIG` in a copy of the example).
 
-`hello.bin` (392 bytes) is a device program as an RV64 program: it loads
+`hello.bin` (400 bytes) is a device program as an RV64 program: it loads
 two tiles into the SMEM of an SM, multiplies them there and copies the
 product back. The image was built by the r2-toolchain
 (`r2-build --config configs/2p-smem.yaml`) from this source:
@@ -35,7 +36,7 @@ fn hello(_: &Args) {
 
 `N` is 128 and `BYTES` is `N * N * 2`: A and B are 128 x 128 bf16
 matrices. The image holds the trap word at offset 0, the start code at
-offset 4, the program, and its record at offset 0x140 (entry 0x2a, name
+offset 4, the program, and its record at offset 0x148 (entry 0x2a, name
 `hello`, node type `root`). The program expects A at `root.gpc0.hbm+0x0`
 and B at `root.gpc0.hbm+0x8000`, and writes C to `root.gpc0.hbm+0x10000`.
 
@@ -96,7 +97,7 @@ offset 0xd8 of the device image) and `sm_tile` (node type `sm`, a
 240-byte image at offset 0xf8 of the cluster image). Each record has
 entry 0x2a.
 
-`encoder.bin` (16,128 bytes) is a vision encoder kernel (27 layers of
+`encoder.bin` (16,112 bytes) is a vision encoder kernel (27 layers of
 width 1152, 16 heads of 72, an FFN of 4304, three images of 256 patches,
 and a projector to a width of 2048), built by the r2-toolchain
 (`r2-build --config configs/2p.yaml`). Its Muon tasks run the kernels of
@@ -110,10 +111,10 @@ operands are in the tensor memory of each SM, and on configs/2p-smem.yaml
 the run stops with `Unowned`. The image holds every program of the
 kernel: the device program `encoder` (node type `root`, entry 0x2a)
 embeds the image of the cluster program `encoder_cluster` (node type
-`gpc`, entry 0x2ac, 15,808 bytes), which embeds the image of the SM
-program `encoder_step` (node type `sm`, entry 0x26f2, 13,024 bytes). The
+`gpc`, entry 0x2aa, 15,792 bytes), which embeds the image of the SM
+program `encoder_step` (node type `sm`, entry 0x26ee, 13,016 bytes). The
 cluster image is at offset 248 of the device image, and the SM image at
-offset 2,696 of the cluster image (2,944 of the device image). The device
+offset 2,688 of the cluster image (2,936 of the device image). The device
 starts `encoder_cluster` on each cluster. A cluster holds one half of the
 patches of each image and runs the steps of the encoder in stream order:
 for each step it starts one `encoder_step` program on each SM, in epoch
@@ -123,13 +124,13 @@ the other half of each image from the HBM of the other cluster. A step
 program returns without waiting for its tasks, and the programs of the
 next step name the keys of those tasks.
 
-`probe2.bin` (424 bytes) has one task of each descriptor form of ABI
-version 3 on root.gpc0.sm0: a 2D copy, a matmul with B transposed, a
+`probe2.bin` (432 bytes) has one task of each descriptor form of ABI
+version 4 on root.gpc0.sm0: a 2D copy, a matmul with B transposed, a
 Muon task that runs the registry kernel `epilogue` (id 2, an 80-byte
 argument block) with the flag `BIAS`: out = bf16(C + bias), and an opaque
 Muon task (kernel 0, its 24-byte block) that reads `out` (32 KiB, 16,384
 lane operations) and writes nothing; the program waits for version 2 of
-`out`. Its record is at offset 0x160 (entry 0x2a, name `probe2`, node type
+`out`. Its record is at offset 0x168 (entry 0x2a, name `probe2`, node type
 `root`). The argument blocks are the structs that the toolchain generates
 from the kernel registry (crates/sim-core/kernels.yaml). `null` writes
 nothing for a Muon task (the short form `--functional builtin` puts the

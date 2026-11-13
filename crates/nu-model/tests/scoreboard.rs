@@ -665,6 +665,48 @@ fn a_key_of_an_earlier_epoch_waits_for_its_producer_in_flight() {
     assert_eq!(tb.complete(p).ready, vec![c.task]);
 }
 
+/// Epoch `from` writes A (P, still executing); the change to epoch `to`
+/// accepts the new write N of A while P's key is in flight. A program wait
+/// and a remote Await on P's key resolve when P completes, not when N does;
+/// a wait on N's key resolves when N completes.
+fn a_new_epoch_write_with_an_earlier_epoch_write_in_flight(from: u64, to: u64) {
+    let mut tb = tables();
+    let a = r(0, 4);
+    tb.set_epoch(from).unwrap();
+    let p = run(&mut tb, tv(a, &[]));
+    tb.set_epoch(to).unwrap();
+    let n = tb.invoke(tv(a, &[]), 0).unwrap();
+    assert_eq!(n.version, Some(ev(to, 1)));
+    tb.issue(n.task).unwrap();
+    let WaitStatus::Pending(old) = tb.wait(key(a, ev(from, 1))).unwrap().0 else {
+        panic!("the key of epoch {from} waits for P");
+    };
+    let WaitStatus::Pending(new) = tb.wait(key(a, ev(to, 1))).unwrap().0 else {
+        panic!("the key of epoch {to} waits for N");
+    };
+    let msg = AwaitMsg {
+        from: NeutrinoId(1),
+        to: NeutrinoId(0),
+        request: RequestId(7),
+        key: key(a, ev(from, 1)),
+    };
+    handle_await(&mut tb, &msg).unwrap();
+    let fx = tb.complete(n.task);
+    assert_eq!(fx.waits_done, vec![new]);
+    assert!(fx.resolves.is_empty());
+    let fx = tb.complete(p);
+    assert_eq!(fx.waits_done, vec![old]);
+    assert_eq!(fx.resolves.len(), 1);
+    // After P retires its key is done: a key of an earlier epoch.
+    assert_eq!(tb.wait(key(a, ev(from, 1))).unwrap().0, WaitStatus::Done);
+}
+
+#[test]
+fn a_new_epoch_write_is_accepted_while_an_earlier_epoch_write_is_in_flight() {
+    a_new_epoch_write_with_an_earlier_epoch_write_in_flight(0, 1);
+    a_new_epoch_write_with_an_earlier_epoch_write_in_flight(255, 0);
+}
+
 #[test]
 fn a_key_of_a_later_epoch_is_adopted_by_the_write_of_that_epoch() {
     // In epoch 1 a consumer names (A, 2 << 24 | 1): pending. The write of

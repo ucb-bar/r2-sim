@@ -57,7 +57,7 @@ fabric:
 memory:
   - {name: smem, type: scratch, addr: [[0x0, 0x20000]], bw_bytes: 128, beat_bytes: 32, latency: 34,
      slave: [$this.lbus, $this.smsbus]}
-  - {name: sync, type: sync, addr: [[0x1F0000000, 0x1F1000000]]}
+  - {name: sync, type: sync, addr: [[0x10000000, 0x11000000]]}
 compute:
   - {name: atlas0, type: tensor, rate: {bf16: 128, fp8: 256, mxfp4: 512},
      quantize: none, operand_reuse: none, acc_buffer: 0, master: [$this.lbus]}

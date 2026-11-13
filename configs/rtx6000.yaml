@@ -16,12 +16,14 @@
 # and no NUMA), so every dependency on them registers at the root Neutrino;
 # its tables are sized accordingly. Programs address the linear ranges of
 # the hash links; the physical slice and channel ranges are where the
-# blocks sit. Own spaces: offset_bits 38 (256 GiB per node); fields gpc:4,
-# sm:5.
+# blocks sit. Own spaces in 39 bits (a key holds 32 bits of 128-byte
+# granule address): the root's is [0, 2^38) (root_bits 38); every other
+# node's is 2^29 bytes (offset_bits 29; fields gpc:4, sm:5) in [2^38, 2^39).
 #   root          L2 linear at 0x0 (128 MiB), physical at 4 GiB; sync at
 #                 0x1F0000000; GDDR7 linear at 32 GiB (96 GiB), physical at 128 GiB
-#   gpc g         (g + 1) << 43: its sync space
-#   gpc g, SM s   ((g + 1) << 43) | ((s + 1) << 38): its smem and sync space
+#   gpc g         2^38 | (g + 1) << 34: its sync space at 0x10000000
+#   gpc g, SM s   2^38 | (g + 1) << 34 | (s + 1) << 29: its smem, and its
+#                 sync space at 0x10000000
 #
 # The GPC read limit is the data in flight per GPC (rtx6000-gpc.yaml).
 # Not modeled (recorded): DRAM traffic does not pass
@@ -36,8 +38,9 @@ global:
   flow: readyvalid
   hop_queue: 4             # messages per hop stage and class (decided 2026-11-09: one message per hop made a Resolve fan-out queue)
   address:
+    root_bits: 38
     fields: [{name: gpc, bits: 4}, {name: sm, bits: 5}]
-    offset_bits: 38
+    offset_bits: 29
 
 device:
   name: root

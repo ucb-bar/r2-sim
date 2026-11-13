@@ -161,7 +161,7 @@ fn a_null_atlas_in_a_builtin_run_warns_at_the_read_of_c() {
     assert_eq!(applies(&d), pairs(&mixed));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("warning NullRead") && stdout.contains("[0x1200010000, 0x1200018000)"),
+        stdout.contains("warning NullRead") && stdout.contains("[0x5200010000, 0x5200018000)"),
         "{stdout}"
     );
     let stats: Value =

@@ -14,8 +14,9 @@ global:
   flow: readyvalid
   hop_queue: 4             # messages per hop stage and class (decided 2026-11-09: one message per hop made a Resolve fan-out queue)
   address:
+    root_bits: 38              # the address map of rtx6000.yaml
     fields: [{name: gpc, bits: 4}, {name: sm, bits: 5}]
-    offset_bits: 38
+    offset_bits: 29
 
 device:
   name: root

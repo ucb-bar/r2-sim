@@ -94,17 +94,17 @@ fn the_three_level_dump() {
     let want = [
         (
             848,
-            "8cc9f73f886b153d768d792d934bc68dc338d30666db309596f1b14c8d34bda3",
+            "9239e4ca8ff0ce80339ec885223ad326dcdd2244680d6d160d432d117a1455c5",
             true,
         ),
         (
             560,
-            "efa4858698d80443ce1869c1b0a10d07fd539ecca8c8475f766f8a5177b66572",
+            "d30a66f52147fe02658970531dd0eb024aeda02083b764c3242a7603b19ff3fa",
             false,
         ),
         (
             240,
-            "e6b1388e9ac0dd37125398bbb9536a39ab9183dccef13912356cc30722e91e11",
+            "54b5f4fd6996499fc7255d5733e1688d64b21b6979f6d51c8f73321018060451",
             false,
         ),
     ];
@@ -154,7 +154,7 @@ fn the_three_level_dump() {
     }
     assert_eq!(seen.len(), 11);
     // The pcs: the device's IMEM copies at 0x90 and spawns at 0xae, the
-    // matmuls at 0x8c; the copies run on their node's instruction DMA.
+    // matmuls at 0x8a; the copies run on their node's instruction DMA.
     let opcodes: Vec<&str> = m["opcodes"]
         .as_array()
         .unwrap()
@@ -173,7 +173,7 @@ fn the_three_level_dump() {
         match (op, nu) {
             ("imem_copy", 0) => assert_eq!(pc, 0x90),
             ("spawn", 0) => assert_eq!(pc, 0xae),
-            ("atlas.matmul", _) => assert_eq!(pc, 0x8c),
+            ("atlas.matmul", _) => assert_eq!(pc, 0x8a),
             _ => {}
         }
         if op == "imem_copy" {

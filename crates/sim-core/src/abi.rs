@@ -4,8 +4,9 @@
 //!
 //! * address bits: the bits of a global byte address, those of the
 //!   highest own-space bound;
-//! * key address bits: the address bits less the granule shift; a key is
-//!   `version << key_addr_bits | granule address`;
+//! * key address bits: [`KEY_ADDR_BITS`], whatever the configuration; a
+//!   key is `version << KEY_ADDR_BITS | granule address`, and a
+//!   configuration whose granule addresses need more bits is refused;
 //! * the PE order of a node: its PEs by increasing [`PeId`], the PE index
 //!   of a descriptor;
 //! * the data scratch of a node: `scratch_bytes` at offset `S` of its own
@@ -18,8 +19,12 @@ use nu_model::{NeutrinoId, Range};
 
 use crate::{Built, PeId};
 
-/// The ABI version of the descriptors and program records.
-pub const VERSION: u32 = 3;
+/// The ABI version of the descriptors and program records. 4: keys with
+/// 32 bits of granule address (2026-11-13).
+pub const VERSION: u32 = 4;
+/// The bits of the granule address in a key; the 32-bit version is above
+/// them.
+pub const KEY_ADDR_BITS: u32 = 32;
 /// The IMEM offset where a program starts; offset 0 holds a trap.
 pub const START_VECTOR: u64 = 4;
 /// Bytes of a program record in an IMEM: entry u64, abi_version u32,
@@ -51,9 +56,16 @@ pub fn addr_bits(b: &Built) -> u32 {
     64 - (end.max(2) - 1).leading_zeros()
 }
 
-/// The bits of the granule address in a key; the version is above them.
-pub fn key_addr_bits(b: &Built) -> u32 {
-    addr_bits(b) - granule_shift(b)
+/// The base of the spaces of the non-root nodes: their prefix is this
+/// base or their address fields (0 without a root span).
+pub fn node_base(b: &Built) -> u64 {
+    b.node_base()
+}
+
+/// The bits of the granule address in a key: [`KEY_ADDR_BITS`]. The
+/// configuration check keeps `addr_bits(b) - granule_shift(b)` within it.
+pub fn key_addr_bits(_b: &Built) -> u32 {
+    KEY_ADDR_BITS
 }
 
 /// The PEs of node `nu` in index order: by increasing [`PeId`].
