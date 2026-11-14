@@ -3006,7 +3006,7 @@ impl Sim {
             Err(DepError::ScoreboardFull) => {
                 return Err(EnterFail::Stall(Stall::Scoreboard, Box::new(desc)))
             }
-            Err(e) => return Err(EnterFail::Fatal(FatalError::Dep(e))),
+            Err(e) => return Err(EnterFail::Fatal(dep_fatal(e))),
         };
         let gid = self.next_gid;
         self.next_gid += 1;
@@ -3138,7 +3138,7 @@ impl Sim {
     fn dep_error(&mut self, nu: NeutrinoId, gid: Option<u64>, req: Request, e: DepError) {
         match e {
             DepError::ScoreboardFull => self.stall(nu, req, Stall::Scoreboard),
-            _ => self.fatal(nu, gid, FatalError::Dep(e)),
+            _ => self.fatal(nu, gid, dep_fatal(e)),
         }
     }
 
@@ -3835,6 +3835,17 @@ impl Sim {
         for w in retry {
             self.try_issue(PeId(w as u32));
         }
+    }
+}
+
+/// The fatal error of a dependency error: a key that names more than one
+/// open producer is Invalid (2026-11-14); the others keep their names.
+pub(super) fn dep_fatal(e: DepError) -> FatalError {
+    match e {
+        DepError::OpenCovers { addr, count } => FatalError::Invalid(format!(
+            "the unversioned key {addr:#x} has {count} producers that are not done (at most one)"
+        )),
+        e => FatalError::Dep(e),
     }
 }
 

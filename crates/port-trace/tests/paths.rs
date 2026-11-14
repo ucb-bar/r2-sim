@@ -353,6 +353,10 @@ fn unversioned_keys_and_supersede() {
                             vec![Dep::Unversioned(hbm)],
                         ))
                         .await;
+                        // One open producer per unversioned key
+                        // (2026-11-14): the second write of A starts after
+                        // the first is done, and supersedes its entry.
+                        c.wait_unversioned(hbm).await;
                         c.invoke(Descriptor::dma(dma, hbm + 0x20000, a, 4096).unversioned())
                             .await;
                         c.wait_unversioned(hbm).await;
@@ -373,7 +377,8 @@ fn unversioned_keys_and_supersede() {
         has(g, "INV 2 1 28f80000 1 ffffffff 0 -1 1 -1 1 1 28000000 0"),
         "{g}"
     );
-    // The second DMA of A supersedes the first: it retires at completion.
+    // The second DMA of A supersedes the first, done one: it retires when
+    // the second enters.
     assert!(has(g, "INV 3 1 28000000 8 ffffffff 0 0 0 -1 0"), "{g}");
     assert!(has(g, "CMP 1") && has(g, "= RETIRE 1"), "{g}");
     assert!(has(g, "WAIT 1 28000000 0") && has(g, "= WAITDONE"), "{g}");

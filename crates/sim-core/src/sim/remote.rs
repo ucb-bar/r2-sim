@@ -794,7 +794,7 @@ impl Sim {
                         }
                         ack
                     }
-                    Err(e) => return self.fatal(to, None, FatalError::Dep(e)),
+                    Err(e) => return self.fatal(to, None, super::dep_fatal(e)),
                 };
                 let kind = MsgKind::AwaitAck {
                     req: m.request,

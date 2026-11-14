@@ -252,7 +252,7 @@ fn wait_on_a_range_nobody_produces_is_reported() {
 }
 
 #[test]
-fn unordered_writers_warn() {
+fn unordered_writers_are_invalid() {
     let n = node(Knobs::default());
     // Two unversioned writers of one range with no order between them.
     let (mut d1, mut d2) = (n.dma(0, 0, KB8), n.dma(0, 0, 4096));
@@ -266,14 +266,14 @@ fn unordered_writers_warn() {
         let h = ctx.invoke(mm).await;
         ctx.wait(h.addr, h.version).await;
     });
+    // The matmul's unversioned key names two open producers (2026-11-14).
     let s = sim.run();
-    assert_eq!(s.fatal, None);
-    assert_eq!(s.warnings.len(), 1);
-    assert_eq!(s.warnings[0].gid, Some(2));
-    assert!(matches!(
-        s.warnings[0].warning,
-        SimWarning::Dep(Warning::MultipleCovers { count: 2, .. })
-    ));
+    assert!(
+        matches!(&s.fatal, Some(f) if matches!(&f.error,
+            sim_core::FatalError::Invalid(m) if m.contains("has 2 producers that are not done"))),
+        "{:?}",
+        s.fatal
+    );
 }
 
 #[test]

@@ -146,22 +146,68 @@ fn an_address_inside_a_producer_resolves() {
     assert_eq!(tb.pending_len(), 1);
 }
 
+// ---- one open producer per unversioned key (2026-11-14) ----
+
 #[test]
-fn multiple_executing_covers_count_all_and_warn() {
+fn two_open_covers_are_an_error() {
+    // Two executing producers hold granule 1: an invoke, a wait and an
+    // Await that look it up are refused, and nothing changes.
     let mut tb = tables();
-    let outer = run(&mut tb, t(r(0, 8), &[]));
-    let inner = run(&mut tb, t(r(0, 4), &[]));
+    let _outer = run(&mut tb, t(r(0, 8), &[]));
+    let _inner = run(&mut tb, t(r(0, 4), &[]));
+    let open = DepError::OpenCovers {
+        addr: at(1),
+        count: 2,
+    };
+    assert_eq!(tb.invoke(t(r(20, 1), &[at(1)]), 0).unwrap_err(), open);
+    assert_eq!(tb.wait(Dep::Unversioned(at(1))).unwrap_err(), open);
+    let msg = AwaitMsg {
+        from: NeutrinoId(1),
+        to: NeutrinoId(0),
+        request: RequestId(0),
+        key: Dep::Unversioned(at(1)),
+    };
+    assert_eq!(handle_await(&mut tb, &msg).unwrap_err(), open);
+    assert_eq!(tb.scoreboard_len(), 0);
+    // A producer still in the scoreboard counts as open too.
+    let mut tb = tables();
+    let _a = run(&mut tb, t(r(0, 8), &[]));
+    let b = tb.invoke(t(r(0, 4), &[at(30)]), 0).unwrap();
+    assert!(!b.ready);
+    assert_eq!(tb.invoke(t(r(20, 1), &[at(1)]), 0).unwrap_err(), open);
+}
+
+#[test]
+fn one_open_cover_is_waited_on_and_done_covers_do_not_count() {
+    // P1 done, P2 executing: the lookup waits on P2 only.
+    let mut tb = tables();
+    let p1 = run(&mut tb, t(r(0, 8), &[]));
+    tb.complete(p1);
+    let p2 = run(&mut tb, t(r(0, 4), &[]));
     let c = tb.invoke(t(r(20, 1), &[at(1)]), 0).unwrap();
-    assert_eq!(tb.depcount(c.task), Some(2));
+    assert_eq!(tb.depcount(c.task), Some(1));
+    assert_eq!(tb.complete(p2).ready, vec![c.task]);
+}
+
+#[test]
+fn all_covers_done_is_done_and_no_cover_is_pending() {
+    let mut tb = tables();
+    // P1 (granules 0-7) and P2 (0-3) both hold granule 1; both are done
+    // (P2 does not cover P1's range, so P1's entry stays).
+    let p1 = run(&mut tb, t(r(0, 8), &[]));
+    tb.complete(p1);
+    let p2 = run(&mut tb, t(r(0, 4), &[]));
+    tb.complete(p2);
+    let c = tb.invoke(t(r(20, 1), &[at(1)]), 0).unwrap();
+    assert!(c.ready, "every cover of granule 1 is done");
     assert_eq!(
-        c.effects.warnings,
-        vec![Warning::MultipleCovers {
-            addr: at(1),
-            count: 2
-        }]
+        tb.wait(Dep::Unversioned(at(1))).unwrap().0,
+        WaitStatus::Done
     );
-    assert!(tb.complete(inner).ready.is_empty());
-    assert_eq!(tb.complete(outer).ready, vec![c.task]);
+    // No cover: a pending entry.
+    let n = tb.invoke(t(r(21, 1), &[at(40)]), 0).unwrap();
+    assert!(!n.ready);
+    assert_eq!(tb.pending_len(), 1);
 }
 
 #[test]
@@ -285,17 +331,17 @@ fn join_task_fans_in() {
 }
 
 #[test]
-fn wait_counts_every_executing_cover() {
+fn a_wait_on_one_open_cover_ends_at_its_completion() {
+    // (A wait on two open covers is an error: two_open_covers_are_an_error.)
     let mut tb = tables();
     let outer = run(&mut tb, t(r(0, 8), &[]));
+    tb.complete(outer);
     let inner = run(&mut tb, t(r(0, 4), &[]));
-    let (ws, fx) = tb.wait(Dep::Unversioned(at(1))).unwrap();
+    let (ws, _) = tb.wait(Dep::Unversioned(at(1))).unwrap();
     let WaitStatus::Pending(wid) = ws else {
-        panic!("two pending covers");
+        panic!("one open cover");
     };
-    assert_eq!(fx.warnings.len(), 1);
-    assert!(tb.complete(inner).waits_done.is_empty());
-    assert_eq!(tb.complete(outer).waits_done, vec![wid]);
+    assert_eq!(tb.complete(inner).waits_done, vec![wid]);
     assert_eq!(tb.pending_waits(), 0);
 }
 

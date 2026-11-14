@@ -335,21 +335,22 @@ pub enum DepError {
     VersionsFull,
     /// The owner-side inbound ref table is full.
     InboundRefsFull,
+    /// An unversioned lookup found more than one producer that holds the
+    /// address and is not done (in the scoreboard or executing): a key
+    /// names at most one open producer (the tag slot of its consumer;
+    /// 2026-11-14).
+    OpenCovers {
+        /// The looked-up address.
+        addr: u64,
+        /// The producers that hold it and are not done.
+        count: u32,
+    },
 }
 
 /// A condition that is legal but suspicious.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Warning {
-    /// `addr` is in the `dst` of `count` executing unversioned entries at
-    /// one lookup: writers that the program did not order. Done entries and
-    /// entries still in the scoreboard do not count.
-    MultipleCovers {
-        /// The looked-up address.
-        addr: u64,
-        /// Executing entries that contain `addr`.
-        count: u32,
-    },
     /// An unversioned key and a versioned write meet at one address: no
     /// write of the versioned range adopts or resolves the unversioned
     /// key, so its waiters may never wake. Raised when an unversioned
@@ -734,11 +735,28 @@ impl DepTables {
         }
         Ok(match *key {
             Dep::Unversioned(a) => {
-                let tags = self.bind(self.covers(a));
-                if tags.is_empty() {
-                    Found::New
-                } else {
-                    Found::Tags(tags)
+                // At most one producer that holds `a` may be open; done
+                // ones do not count. All done: the key is done.
+                let covers = self.covers(a);
+                if covers.is_empty() {
+                    return Ok(Found::New);
+                }
+                let open: Vec<Tag> = covers
+                    .into_iter()
+                    .filter(|t| match t {
+                        Tag::Task(id) => self.task(*id).phase != Phase::Done,
+                        Tag::Pending(_) => true,
+                    })
+                    .collect();
+                match open.len() {
+                    0 => Found::Done,
+                    1 => Found::Tags(open),
+                    n => {
+                        return Err(DepError::OpenCovers {
+                            addr: a,
+                            count: n as u32,
+                        })
+                    }
                 }
             }
             Dep::Versioned { addr, version } => {
@@ -992,14 +1010,12 @@ impl DepTables {
                 .copied()
                 .zip(new_pending.iter().copied()),
         );
-        for (i, plan) in plans.into_iter().enumerate() {
-            let d = spec.deps[i];
+        for plan in plans {
             let tags = match plan {
                 DepPlan::Done => continue,
                 DepPlan::NewPending(k) => vec![Tag::Pending(new_pending_ids[k])],
                 DepPlan::Covers(tags) => tags,
             };
-            self.warn_covers(&tags, d, &mut effects);
             for tag in tags {
                 self.attach(task, tag);
             }
@@ -1215,15 +1231,13 @@ impl DepTables {
         let mut out = Effects::default();
         let pending: Vec<Tag> = match self.find(&key)? {
             Found::Done => Vec::new(),
-            Found::Tags(tags) => {
-                self.warn_covers(&tags, key, &mut out);
-                tags.into_iter()
-                    .filter(|t| match t {
-                        Tag::Task(t) => self.task(*t).phase != Phase::Done,
-                        Tag::Pending(_) => true,
-                    })
-                    .collect()
-            }
+            Found::Tags(tags) => tags
+                .into_iter()
+                .filter(|t| match t {
+                    Tag::Task(t) => self.task(*t).phase != Phase::Done,
+                    Tag::Pending(_) => true,
+                })
+                .collect(),
             Found::New => {
                 if remote && self.inbound_refs.len() >= self.cfg.inbound_ref_capacity {
                     return Err(DepError::InboundRefsFull);
@@ -1237,41 +1251,6 @@ impl DepTables {
             return Err(DepError::InboundRefsFull);
         }
         Ok((pending, out))
-    }
-
-    /// The covers a lookup binds to: the newest (by invoke order), and every
-    /// other cover that is not done (unordered writers, or ordered ones still
-    /// running). Older done covers are earlier values of a recycled range.
-    fn bind(&self, tags: Vec<Tag>) -> Vec<Tag> {
-        if tags.len() <= 1 {
-            return tags;
-        }
-        let newest = tags
-            .iter()
-            .filter_map(|t| match t {
-                Tag::Task(id) => Some((self.task(*id).seq, *t)),
-                Tag::Pending(_) => None,
-            })
-            .max_by_key(|(seq, _)| *seq)
-            .map(|(_, t)| t);
-        tags.into_iter()
-            .filter(|t| match t {
-                Tag::Task(id) => Some(*t) == newest || self.task(*id).phase != Phase::Done,
-                Tag::Pending(_) => true,
-            })
-            .collect()
-    }
-
-    /// Covering writers that are executing (issued, not done). Two or more
-    /// at one lookup are unordered writers (Neutrino spec Section 7.4); covers still in the
-    /// scoreboard are ordered by their deps and do not count.
-    fn executing_count(&self, tags: &[Tag]) -> u32 {
-        tags.iter()
-            .filter(|t| match t {
-                Tag::Task(t) => self.task(*t).phase == Phase::Executing,
-                Tag::Pending(_) => false,
-            })
-            .count() as u32
     }
 
     fn add_waiter(&mut self, tags: &[Tag], w: Waiter) {
@@ -1427,16 +1406,6 @@ impl DepTables {
 
     /// Warns when a lookup of `key` resolves to more than one executing
     /// cover.
-    fn warn_covers(&self, tags: &[Tag], key: Dep, out: &mut Effects) {
-        let count = self.executing_count(tags);
-        if count > 1 {
-            out.warnings.push(Warning::MultipleCovers {
-                addr: key.addr(),
-                count,
-            });
-        }
-    }
-
     fn pending_mut(&mut self, p: PendingId) -> &mut PendingEntry {
         self.pending.get_mut(p.0 as usize).expect("pending")
     }
