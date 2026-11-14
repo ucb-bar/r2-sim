@@ -2916,6 +2916,16 @@ impl Sim {
             );
             return Err(EnterFail::Fatal(FatalError::Invalid(msg)));
         }
+        // The key cap (the tag slots of a scoreboard entry): local and
+        // remote keys together.
+        let max = self.nus[nu.0 as usize].cfg.tables.max_keys;
+        if desc.deps.len() > max {
+            let msg = format!(
+                "a task with {} keys, above the cap of {max} (max_keys)",
+                desc.deps.len()
+            );
+            return Err(EnterFail::Fatal(FatalError::Invalid(msg)));
+        }
         // Split the deps by owner; remote ones count as external deps.
         let mut local = Vec::with_capacity(desc.deps.len());
         let mut remote = Vec::new();

@@ -87,6 +87,7 @@ pub fn node(k: Knobs) -> Node {
                 version_capacity: 16,
                 inbound_ref_capacity: 4,
                 issue_headroom: 0,
+                max_keys: nu_model::MAX_KEYS,
                 granule: 512,
             },
             // The hand computations exclude descriptor assembly.

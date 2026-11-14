@@ -566,8 +566,9 @@ fn a_deadlock_names_a_full_version_table_and_its_waiting_invokes() {
 fn a_join_with_20_deps_travels_in_3_beats() {
     // 24 + 8 x 20 = 184 B: 3 beats, 20 + 6 x 3 = 38 cycles. sm1
     // first writes version 1 of 20 ranges with local joins (done by 208);
-    // sm0 forwards the join on them at 208, so it is ready on arrival.
-    let b = built_with(&[]);
+    // sm0 forwards the join on them at 208, so it is ready on arrival. The
+    // key cap allows the 20 keys (rule 1, 2026-11-14).
+    let b = built_with(&["max_keys=20"]);
     let (sm0, sm1) = (b.nu("root.gpc0.sm0"), b.nu("root.gpc0.sm1"));
     // Joins live in the owner's sync-only space.
     let s1 = b.sync_only(sm1).unwrap().base;

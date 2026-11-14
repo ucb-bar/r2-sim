@@ -67,7 +67,8 @@
 //!   `functional` selects the backends.
 //! * `neutrino`: every key of [`NeutrinoConfig`] (`scoreboard`, `execution`, `pending`,
 //!   `versions` (default 256), `inbound_refs`, `inbound_invokes`, `outbound_deps`, `outbound_invokes`,
-//!   `issue_headroom` (default: the node's number of compute elements), `t_retry`,
+//!   `issue_headroom` (default: the node's number of compute elements),
+//!   `max_keys` (the most keys of one task's deps, default 6), `t_retry`,
 //!   `c_invoke`, `c_base`, `c_dep`, `c_word` (descriptor assembly),
 //!   `c_plan` (per planned task), `c_wait`, `c_version`, `c_vreset`, `c_complete`,
 //!   `c_load`, `c_store`, `c_spawn`, `c_resolve`, `scalar_rate`,
@@ -752,6 +753,7 @@ struct NuSec {
     outbound_invokes: Option<usize>,
     inbound_invokes: Option<usize>,
     issue_headroom: Option<usize>,
+    max_keys: Option<usize>,
     t_retry: Option<u64>,
     c_invoke: Option<u64>,
     c_base: Option<u64>,
@@ -2561,6 +2563,7 @@ fn nu_config(
             version_capacity: s.versions.unwrap_or(d.tables.version_capacity),
             inbound_ref_capacity: s.inbound_refs.unwrap_or(d.tables.inbound_ref_capacity),
             issue_headroom: s.issue_headroom.unwrap_or(pes),
+            max_keys: s.max_keys.unwrap_or(d.tables.max_keys),
             granule,
         },
         costs: super::NuCosts {

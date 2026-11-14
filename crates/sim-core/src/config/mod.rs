@@ -182,6 +182,7 @@ impl Default for NeutrinoConfig {
                 version_capacity: 256,
                 inbound_ref_capacity: 16,
                 issue_headroom: 0,
+                max_keys: nu_model::MAX_KEYS,
                 granule: 512,
             },
             costs: NuCosts::default(),

@@ -39,6 +39,17 @@ fn is_call(image: &[u8], o: usize) -> bool {
     matches!(w & 0x7f, 0x6f | 0x67) && (rd == 1 || rd == 5)
 }
 
+/// The key cap of every node for the encoder image (its joins have up to
+/// 36 keys).
+const ENCODER_KEYS: [&str; 6] = [
+    "--set",
+    "root.neutrino.max_keys=36",
+    "--set",
+    "root.gpc*.neutrino.max_keys=36",
+    "--set",
+    "root.gpc*.sm*.neutrino.max_keys=36",
+];
+
 #[test]
 fn the_encoder_tasks_carry_their_call_paths() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -49,6 +60,9 @@ fn the_encoder_tasks_carry_their_call_paths() {
         .arg(root.join("../../configs/2p.yaml"))
         .args(["--program", "rv", "--image"])
         .arg(root.join("../nu-rv/tests/fixtures/rv/encoder.toml"))
+        // The encoder's joins have up to 36 keys, above the key cap of 6
+        // (rule 1, 2026-11-14), until the image is built with join trees.
+        .args(ENCODER_KEYS)
         .arg("--trace-raw")
         .arg(d.join("raw"))
         .output()

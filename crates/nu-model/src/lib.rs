@@ -27,5 +27,5 @@ pub use remote::{
 pub use scoreboard::{
     epoch_of, epoch_order, version_order, Dep, DepConfig, DepError, DepTables, Effects, Invoked,
     OpenPending, PendingId, Phase, Registration, Tag, TaskId, TaskSpec, WaitId, WaitStatus,
-    Warning, COUNT_MASK, EPOCH_MAX, EPOCH_SHIFT,
+    Warning, COUNT_MASK, EPOCH_MAX, EPOCH_SHIFT, MAX_KEYS,
 };

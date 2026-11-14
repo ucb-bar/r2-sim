@@ -236,9 +236,15 @@ pub struct DepConfig {
     /// enters the scoreboard only while scoreboard and execution table
     /// entries together stay below `execution_capacity - issue_headroom`.
     pub issue_headroom: usize,
+    /// The most keys of one task's deps, local and remote together (the
+    /// tag slots of a scoreboard entry; 2026-11-14).
+    pub max_keys: usize,
     /// Range alignment in bytes; a power of two.
     pub granule: u64,
 }
+
+/// The default key cap of a task ([`DepConfig::max_keys`]).
+pub const MAX_KEYS: usize = 6;
 
 /// A request the tables refuse. Capacity variants are stalls or rejects for
 /// the caller to handle; the others are software errors.
@@ -248,6 +254,14 @@ pub enum DepError {
     /// A destination range that holds no granule (bound 0; the spec's
     /// error `Empty`).
     Empty(Range),
+    /// A task with more keys than [`DepConfig::max_keys`], local and
+    /// remote together.
+    TooManyKeys {
+        /// Its keys.
+        keys: usize,
+        /// The cap.
+        max: usize,
+    },
     /// A destination range whose ends are not multiples of the granule.
     /// r2-sim only: the spec's ranges are in granules.
     Misaligned(Range),
@@ -775,6 +789,13 @@ impl DepTables {
     /// dependencies in other Neutrinos; each is cleared with
     /// [`DepTables::external_resolved`]. No state changes on error.
     pub fn invoke(&mut self, spec: TaskSpec, external_deps: u32) -> Result<Invoked, DepError> {
+        let keys = spec.deps.len() + external_deps as usize;
+        if keys > self.cfg.max_keys {
+            return Err(DepError::TooManyKeys {
+                keys,
+                max: self.cfg.max_keys,
+            });
+        }
         self.invoke_in(spec, external_deps)
     }
 

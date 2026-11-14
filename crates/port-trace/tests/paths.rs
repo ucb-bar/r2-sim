@@ -112,6 +112,7 @@ fn replay(text: &str) -> Vec<String> {
         version_capacity: cap("versions"),
         inbound_ref_capacity: cap("inbound_refs"),
         issue_headroom: cfg["headroom"][0].parse().unwrap(),
+        max_keys: nu_model::MAX_KEYS,
         granule,
     });
     let hx = |s: &str| u64::from_str_radix(s, 16).unwrap();

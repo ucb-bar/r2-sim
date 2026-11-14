@@ -15,6 +15,7 @@ fn cfg(scoreboard: usize, execution: usize, pending: usize) -> DepConfig {
         version_capacity: 4,
         inbound_ref_capacity: 4,
         issue_headroom: 0,
+        max_keys: nu_model::MAX_KEYS,
         granule: G,
     }
 }
@@ -1069,4 +1070,30 @@ fn the_outbound_dep_table_records_its_peak() {
     q.open(NeutrinoId(1), k(8), nu_model::Purpose::Wait(2))
         .unwrap();
     assert_eq!((q.open_count(), q.peak()), (2, 2));
+}
+
+// ---- the key cap (2026-11-14) ----
+
+#[test]
+fn a_task_has_at_most_max_keys_keys_local_and_remote_together() {
+    // The cap 6: 6 keys enter, 7 do not, and remote keys count. (Each key
+    // with no producer takes a pending entry.)
+    let mut tb = DepTables::new(cfg(16, 16, 16));
+    let keys = |n: u64| {
+        (0..n)
+            .map(|i| Dep::Unversioned(at(10 + i)))
+            .collect::<Vec<_>>()
+    };
+    assert!(tb.invoke(TaskSpec::new(r(0, 1), keys(6)), 0).is_ok());
+    let e = tb.invoke(TaskSpec::new(r(1, 1), keys(7)), 0).unwrap_err();
+    assert_eq!(e, DepError::TooManyKeys { keys: 7, max: 6 });
+    let e = tb.invoke(TaskSpec::new(r(2, 1), keys(4)), 3).unwrap_err();
+    assert_eq!(e, DepError::TooManyKeys { keys: 7, max: 6 });
+    // The cap 2.
+    let mut c = cfg(16, 16, 16);
+    c.max_keys = 2;
+    let mut tb = DepTables::new(c);
+    assert!(tb.invoke(TaskSpec::new(r(0, 1), keys(1)), 1).is_ok());
+    let e = tb.invoke(TaskSpec::new(r(1, 1), keys(2)), 1).unwrap_err();
+    assert_eq!(e, DepError::TooManyKeys { keys: 3, max: 2 });
 }

@@ -19,6 +19,7 @@ fn tables(pending: usize, inbound_refs: usize) -> DepTables {
         version_capacity: 4,
         inbound_ref_capacity: inbound_refs,
         issue_headroom: 0,
+        max_keys: nu_model::MAX_KEYS,
         granule: G,
     })
 }
