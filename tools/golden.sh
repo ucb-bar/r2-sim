@@ -28,8 +28,12 @@ run_all() {
     "$R2SIM" run --config "configs/$config.yaml" --program rv --image "$FIXTURES/$image.toml" \
       "$@" --stats "$out/$name.json" ${GOLDEN_ARGS:-} > "$out/$name.log" 2>&1
   }
-  run encoder_a0 2p encoder --acc-buffer 0 &
-  run encoder_a1048576 2p encoder --acc-buffer 1048576 &
+  # The encoder's joins have up to 36 keys, above the key cap of 6
+  # (max_keys, 2026-11-14), until the image is built with join trees.
+  local keys=(--set "root.neutrino.max_keys=36" --set "root.gpc*.neutrino.max_keys=36"
+    --set "root.gpc*.sm*.neutrino.max_keys=36")
+  run encoder_a0 2p encoder --acc-buffer 0 "${keys[@]}" &
+  run encoder_a1048576 2p encoder --acc-buffer 1048576 "${keys[@]}" &
   run three_level 2p-smem three-level &
   run hello 2p-smem hello &
   wait
