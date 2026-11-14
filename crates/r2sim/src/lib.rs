@@ -22,7 +22,7 @@ use sim_core::{build_config_file, Built, FatalError, ProfileRegistry, SimWarning
 /// The command line.
 pub const USAGE: &str = "usage: r2sim run --config C --program rv [--param args=NAME] [--param limit=N] \
 [--functional null|builtin|python] [--image FILE.toml] [--image-out FILE.safetensors] [--stats OUT] [--timeline] [--thread-timeline FILE.jsonl] [--quantize tile|none] \
-[--cocharge longest|own] [--flow readyvalid|ticket] [--null-loads error|zero] [--check-deps] [--phase-stats] [--operand-reuse none|row_panel] [--acc-buffer BYTES] [--set PATH=VALUE ...] [--trace-out DIR [--bin CYCLES] [--window A:B] [--node PATH]] [--trace-raw DIR [--trace-zstd] [--trace-config FILE]] [--no-diagnostics]
+[--cocharge longest|own] [--flow readyvalid|ticket] [--null-loads error|zero] [--check-deps] [--phase-stats] [--operand-reuse none|row_panel] [--acc-buffer BYTES] [--set PATH=VALUE ...] [--trace-out DIR [--bin CYCLES] [--window A:B] [--node PATH]] [--trace-raw DIR [--trace-zstd] [--trace-config FILE]] [--port-trace DIR] [--no-diagnostics]
        r2sim kernels: prints the Muon kernel registry as JSON (the key kernels of a plug-in's configuration)";
 
 /// A functional backend of the command line.
@@ -144,6 +144,9 @@ pub struct Options {
     pub trace_out: Option<PathBuf>,
     /// `--trace-raw DIR`: the raw trace dump ([`traceraw`]).
     pub trace_raw: Option<PathBuf>,
+    /// `--port-trace DIR`: the port trace of every Neutrino core
+    /// ([`port_trace`]).
+    pub port_trace: Option<PathBuf>,
     /// `--trace-zstd`: compress the raw dump.
     pub trace_zstd: bool,
     /// `--trace-config`: the raw dump's configuration file.
@@ -506,6 +509,21 @@ fn execute(
         }
         None => None,
     };
+    let port = match &a.port_trace {
+        Some(dir) => {
+            let run = port_trace::RunInfo {
+                command: std::env::args().collect(),
+                config: cfg.to_string(),
+                sets: a.sets.iter().chain(&a.model_flags).cloned().collect(),
+                commit: option_env!("R2SIM_COMMIT").unwrap_or("unknown").into(),
+            };
+            let (t, status) = port_trace::PortTracer::create(dir, &b, &run)
+                .map_err(|e| format!("--port-trace: {e}"))?;
+            b.sim.set_port_observer(Box::new(t));
+            Some(status)
+        }
+        None => None,
+    };
     let mut sim = b.sim;
     let nodes: Vec<String> = (0..sim.topology().len())
         .map(|i| sim.topology().path_name(NeutrinoId(i as u32)))
@@ -525,6 +543,9 @@ fn execute(
     }
     // The process backend's child exits here.
     drop(backend);
+    if let Some(e) = port.as_ref().and_then(|s| s.borrow().clone()) {
+        return Err(format!("--port-trace: {e}"));
+    }
     // No program reports phases: the phase rows of the raw summary and
     // of the tracer files are empty.
     if let Some((dir, out)) = &raw {

@@ -5,7 +5,9 @@
 //! (`--functional` selects another; `--image` loads a memory image).
 //! It prints a summary to stdout and, with `--stats OUT`, writes the run as
 //! JSON to OUT. `--trace-out DIR` writes the tracer files;
-//! `--trace-raw DIR` writes the raw trace dump for r2-vis. The run itself
+//! `--trace-raw DIR` writes the raw trace dump for r2-vis; `--port-trace
+//! DIR` writes the port trace of every Neutrino core (crate port-trace),
+//! the stimulus of an RTL model of one core. The run itself
 //! is the library's (`r2sim::run`); this file parses the arguments.
 
 use r2sim::{Options, USAGE};
@@ -57,6 +59,7 @@ fn parse(argv: &[String]) -> Result<Options, String> {
             "--phase-stats" => a.phase_stats = true,
             "--trace-out" => a.trace_out = Some(val()?.into()),
             "--trace-raw" => a.trace_raw = Some(val()?.into()),
+            "--port-trace" => a.port_trace = Some(val()?.into()),
             "--trace-zstd" => a.trace_zstd = true,
             "--trace-config" => a.trace_config = Some(val()?.into()),
             "--set" => {

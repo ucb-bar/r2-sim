@@ -47,8 +47,9 @@ use nu_model::{
     handle_await, AckAction, AwaitAck, AwaitMsg, Dep, NeutrinoId, Purpose, RequestId, TaskId,
 };
 
-use super::{trace, EnterFail, Entry, Inbound, ProgState, Sim};
+use super::{port, trace, EnterFail, Entry, Inbound, ProgState, Sim};
 use crate::event::{Event, Stage};
+use crate::port::{Call, PortEvent};
 use crate::profile::{Descriptor, OpcodeId};
 use crate::program::{NuCtx, Response, StartFn};
 use crate::program::{Request, TaskHandle};
@@ -329,12 +330,48 @@ impl Sim {
         retry: bool,
         owner: Owner,
     ) {
+        if self.port.is_some() {
+            self.port_sent(from, to, &kind);
+        }
         let Some((id, class)) = self.make_msg(from, to, kind, retry, owner) else {
             return;
         };
         let src = Stage::Source(from.0, class);
         self.enqueue(src, id);
         self.advance(src);
+    }
+
+    /// The port observer's event of message `kind` leaving `from` for `to`
+    /// (a dependency or hierarchy message; invokes and version resets at
+    /// `close_outbound`).
+    fn port_sent(&mut self, from: NeutrinoId, to: NeutrinoId, kind: &MsgKind) {
+        let e = match kind {
+            MsgKind::Await { msg } => {
+                let n = &self.nus[from.0 as usize];
+                let gid = match n.reqs.purpose(msg.request) {
+                    Some(Purpose::TaskDep(t)) => Some(n.rec(t).gid),
+                    _ => None,
+                };
+                PortEvent::AwaitOut { msg, gid }
+            }
+            MsgKind::AwaitAck { req, ack } => PortEvent::AckOut {
+                to,
+                req: *req,
+                ack: *ack,
+            },
+            MsgKind::Resolve { req } => PortEvent::ResolveOut { to, req: *req },
+            MsgKind::Start { task, start } => PortEvent::StartOut {
+                to,
+                spawn_gid: self.nus[from.0 as usize].rec(*task).gid,
+                epoch: start.epoch as u64,
+            },
+            MsgKind::Return { task } => PortEvent::ReturnOut {
+                to,
+                spawn_gid: self.nus[to.0 as usize].rec(*task).gid,
+            },
+            _ => return,
+        };
+        port!(self, from, e);
     }
 
     /// What message `kind` from `from` to `to` is for (trace-raw 1.6): an
@@ -741,6 +778,9 @@ impl Sim {
                 }
             }
         }
+        if self.port.is_some() {
+            self.port_arrived(from, to, &msg.kind);
+        }
         match msg.kind {
             MsgKind::Await { msg: m } => {
                 let ack = match handle_await(&mut self.nus[to.0 as usize].tables, &m) {
@@ -843,6 +883,39 @@ impl Sim {
         if self.flow == Flow::Ticket {
             self.grant(to);
         }
+    }
+
+    /// The port observer's event of message `kind` from `from` arriving at
+    /// `to` (an `Invoke` or a `VersionReset` enters the inbound invoke
+    /// table now; a `Start`'s event comes with its epoch change).
+    fn port_arrived(&mut self, from: NeutrinoId, to: NeutrinoId, kind: &MsgKind) {
+        let e = match kind {
+            MsgKind::Await { msg } => PortEvent::MsgAwait(msg),
+            MsgKind::AwaitAck { req, ack } => PortEvent::MsgAck {
+                req: *req,
+                ack: *ack,
+            },
+            MsgKind::Resolve { req } => PortEvent::MsgResolve { req: *req },
+            MsgKind::Start { task, start } => PortEvent::MsgStart {
+                from,
+                epoch: start.epoch as u64,
+                spawn_gid: self.nus[from.0 as usize].rec(*task).gid,
+            },
+            MsgKind::Return { task } => PortEvent::MsgReturn {
+                spawn_gid: self.nus[to.0 as usize].rec(*task).gid,
+            },
+            MsgKind::Invoke { desc, call } => PortEvent::MsgInvoke {
+                from,
+                desc,
+                call: Call {
+                    src: call.src,
+                    n: call.n,
+                },
+            },
+            MsgKind::VersionReset { addr } => PortEvent::MsgVReset { from, addr: *addr },
+            _ => return,
+        };
+        port!(self, to, e);
     }
 
     /// Ticket flow, owner side: the answer to request `msg` from `req`. A
@@ -1218,6 +1291,7 @@ impl Sim {
             return self.deadlock(nu);
         }
         self.stats.resends += 1;
+        port!(self, nu, PortEvent::Retry { req: msg.request });
         self.send_msg(nu, owner, MsgKind::Await { msg }, true);
     }
 
@@ -1396,6 +1470,24 @@ impl Sim {
         let Stage::Source(nu, INVOKE) = s else {
             return;
         };
+        if self.port.is_some() {
+            let m = self.msgs[id as usize].as_ref().expect("message");
+            let e = match &m.kind {
+                MsgKind::Invoke { call, .. } => PortEvent::InvokeOut {
+                    to: m.to,
+                    call: Call {
+                        src: call.src,
+                        n: call.n,
+                    },
+                },
+                MsgKind::VersionReset { addr } => PortEvent::VResetOut {
+                    to: m.to,
+                    addr: *addr,
+                },
+                _ => unreachable!("only requests leave the outbound invoke table"),
+            };
+            port!(self, NeutrinoId(nu), e);
+        }
         if self.flow != Flow::ReadyValid || self.tracer.is_none() {
             return;
         }
@@ -1427,6 +1519,7 @@ impl Sim {
             }
             Purpose::Wait(tag) => {
                 if self.nus[nu.0 as usize].state == ProgState::WaitingRemote(tag) {
+                    port!(self, nu, PortEvent::WaitDone);
                     self.respond(nu, Response::Done);
                 }
             }
@@ -1496,6 +1589,15 @@ impl Sim {
                     }
                 }
                 Err(EnterFail::Refused(table, desc)) => {
+                    if let (true, Entry::Inbound(call)) =
+                        (self.nus[nu.0 as usize].refused.is_none(), entry)
+                    {
+                        let call = Call {
+                            src: call.src,
+                            n: call.n,
+                        };
+                        port!(self, nu, PortEvent::Refuse { call, table });
+                    }
                     let n = &mut self.nus[nu.0 as usize];
                     n.inbound.push_front(Inbound::Invoke(entry, *desc));
                     n.refused = Some(table);

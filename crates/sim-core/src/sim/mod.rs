@@ -61,6 +61,16 @@ macro_rules! trace {
 }
 pub(crate) use trace;
 
+/// A port event of core `$nu` for the port observer, if one is installed.
+macro_rules! port {
+    ($s:ident, $nu:expr, $e:expr) => {
+        if let Some(o) = $s.port.as_mut() {
+            o.event($s.now, $nu, $e);
+        }
+    };
+}
+pub(crate) use port;
+
 /// Every calendar is pruned every this many events; a reservation also
 /// prunes the calendars it uses, so the busy ones stay short. Measured
 /// (2026-11-10): the walk over every resource every 16 events took a
@@ -197,6 +207,10 @@ struct Neutrino {
     op: Option<Request>,
     /// The cycle the program made the request in `op`.
     op_call: Cycle,
+    /// The port observer saw `op` (its first attempt), and its first
+    /// stall.
+    op_seen: bool,
+    stall_seen: bool,
     /// The end of the charge of `op` (the program is busy until then).
     op_end: Cycle,
     /// The program's last call and the key of a wait (a deadlock report).
@@ -482,6 +496,11 @@ pub struct Sim {
     extra: Option<Box<dyn Tracer>>,
     /// The tracer of the run; `None`: no observation point does anything.
     tracer: Option<Box<dyn Tracer>>,
+    /// The port observer ([`crate::port`]); `None`: no port hook does
+    /// anything.
+    port: Option<Box<dyn crate::port::PortObserver>>,
+    /// The owned ranges of each Neutrino, in the order they were added.
+    owned: Vec<Vec<Range>>,
     race: RaceCheck,
     /// A load from a plane without data returns zeros
     /// ([`Sim::set_zero_loads`]).
@@ -550,6 +569,8 @@ impl Sim {
             },
             extra: None,
             tracer: None,
+            port: None,
+            owned: Vec::new(),
             race: RaceCheck::Fatal,
             zero_loads: false,
             depcheck: None,
@@ -585,6 +606,27 @@ impl Sim {
     /// [`Sim::set_timeline`], [`Sim::set_marks`] and [`Sim::set_log`].
     pub fn set_tracer(&mut self, t: Box<dyn Tracer>) {
         self.extra = Some(t);
+    }
+
+    /// The flow control of forwarded invokes.
+    pub fn flow(&self) -> Flow {
+        self.flow
+    }
+
+    /// Installs the port observer of the run ([`crate::port`]).
+    pub fn set_port_observer(&mut self, o: Box<dyn crate::port::PortObserver>) {
+        self.port = Some(o);
+    }
+
+    /// The Neutrino that owns `addr`, if any.
+    pub fn owner_of(&self, addr: u64) -> Option<NeutrinoId> {
+        self.owners.owner_of(Addr(addr))
+    }
+
+    /// The ranges that `nu` owns (its memories, its sync-only range and
+    /// the linear ranges of its hash links).
+    pub fn owned_ranges(&self, nu: NeutrinoId) -> &[Range] {
+        &self.owned[nu.0 as usize]
     }
 
     /// Warn when a lookup creates a pending entry over a range that a completed
@@ -1019,6 +1061,7 @@ impl Sim {
         for r in owned {
             self.owners.insert_range(r, id);
         }
+        self.owned.push(owned.to_vec());
         let scalar = self.res.add_flow(
             &format!("{}.scalar", cfg.name),
             Kind::ScalarOps,
@@ -1048,6 +1091,8 @@ impl Sim {
             mb: Rc::new(RefCell::new(Mailbox::default())),
             op: None,
             op_call: 0,
+            op_seen: false,
+            stall_seen: false,
             op_end: 0,
             call: ("", None),
             calls: 0,
@@ -1684,6 +1729,9 @@ impl Sim {
         {
             self.deadlock(NeutrinoId(0));
         }
+        if let Some(mut o) = self.port.take() {
+            o.finish();
+        }
         self.stats.stages = self.stage_stats();
         if let Some(dc) = self.depcheck.take() {
             let names: Vec<String> = (0..self.nus.len())
@@ -1819,10 +1867,15 @@ impl Sim {
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(()) => {
                 n.program = None;
+                port!(self, nu, crate::port::PortEvent::Return);
+                let n = &mut self.nus[nu.0 as usize];
                 // The return waits, as a fence, for the untracked tasks of
                 // the program (2026-10-20).
                 match n.tables.fence() {
-                    WaitStatus::Done => self.program_return(nu),
+                    WaitStatus::Done => {
+                        port!(self, nu, crate::port::PortEvent::WaitDone);
+                        self.program_return(nu)
+                    }
                     WaitStatus::Pending(w) => n.state = ProgState::Returning(w),
                 }
             }
@@ -1871,8 +1924,14 @@ impl Sim {
     /// its return.
     fn wait_done(&mut self, nu: NeutrinoId, w: WaitId) {
         match self.nus[nu.0 as usize].state {
-            ProgState::Waiting(x) if x == w => self.respond(nu, Response::Done),
-            ProgState::Returning(x) if x == w => self.program_return(nu),
+            ProgState::Waiting(x) if x == w => {
+                port!(self, nu, crate::port::PortEvent::WaitDone);
+                self.respond(nu, Response::Done)
+            }
+            ProgState::Returning(x) if x == w => {
+                port!(self, nu, crate::port::PortEvent::WaitDone);
+                self.program_return(nu)
+            }
             _ => {}
         }
     }
@@ -1934,6 +1993,7 @@ impl Sim {
         };
         let n = &mut self.nus[nu.0 as usize];
         n.call = (req.name(), req.key());
+        (n.op_seen, n.stall_seen) = (false, false);
         n.op = Some(req);
         n.op_call = self.now;
         n.op_end = end;
@@ -2054,6 +2114,9 @@ impl Sim {
     /// Executes the pending request after its cost.
     fn exec(&mut self, nu: NeutrinoId) {
         let req = self.nus[nu.0 as usize].op.take().expect("pending request");
+        if self.port.is_some() && !self.nus[nu.0 as usize].op_seen {
+            self.port_request(nu, &req);
+        }
         if let (Request::Wait(key), Some(dc)) = (&req, self.depcheck.as_mut()) {
             // A wait orders the producers of its key before the program's
             // later invokes, loads and stores (a stalled wait that runs
@@ -2071,7 +2134,10 @@ impl Sim {
                 }
             }
             Request::Wait(FENCE) => match self.nus[nu.0 as usize].tables.fence() {
-                WaitStatus::Done => self.respond(nu, Response::Done),
+                WaitStatus::Done => {
+                    port!(self, nu, crate::port::PortEvent::WaitDone);
+                    self.respond(nu, Response::Done)
+                }
                 WaitStatus::Pending(w) => self.nus[nu.0 as usize].state = ProgState::Waiting(w),
             },
             Request::Wait(key) if key.addr() == 0 => {
@@ -2090,7 +2156,10 @@ impl Sim {
                         self.trace_pending(nu, &fx, crate::tracer::PENDING_WAIT, None);
                         self.effects(nu, None, fx);
                         match status {
-                            WaitStatus::Done => self.respond(nu, Response::Done),
+                            WaitStatus::Done => {
+                                port!(self, nu, crate::port::PortEvent::WaitDone);
+                                self.respond(nu, Response::Done)
+                            }
                             WaitStatus::Pending(w) => {
                                 self.nus[nu.0 as usize].state = ProgState::Waiting(w)
                             }
@@ -2237,9 +2306,50 @@ impl Sim {
                     args: Args::Spawn { child },
                 };
                 self.nus[nu.0 as usize].pending_spawn = Some(start);
+                if self.port.is_some() && !self.nus[nu.0 as usize].op_seen {
+                    let call = crate::port::Call {
+                        src: nu,
+                        n: self.nus[nu.0 as usize].calls,
+                    };
+                    port!(
+                        self,
+                        nu,
+                        crate::port::PortEvent::Invoke { desc: &desc, call }
+                    );
+                }
+                self.nus[nu.0 as usize].op_seen = true;
                 self.exec_invoke(nu, desc);
             }
         }
+    }
+
+    /// The port observer's event of the program request `req` at its first
+    /// attempt (a spawn's at its descriptor, in `exec`).
+    fn port_request(&mut self, nu: NeutrinoId, req: &Request) {
+        use crate::port::PortEvent as P;
+        let e = match req {
+            Request::Invoke(desc) => {
+                let call = crate::port::Call {
+                    src: nu,
+                    n: self.nus[nu.0 as usize].calls,
+                };
+                P::Invoke { desc, call }
+            }
+            Request::Wait(FENCE) => P::Fence,
+            Request::Wait(key) => P::Wait(*key),
+            Request::Version(addr, v) => P::Version {
+                addr: *addr,
+                version: *v,
+            },
+            Request::VReset(addr) => P::VReset { addr: *addr },
+            Request::VersionReset => P::VResetAll,
+            Request::Epoch(e) => P::Epoch(*e),
+            // A spawn's event comes with its descriptor; the rest is not
+            // a table request.
+            _ => return,
+        };
+        port!(self, nu, e);
+        self.nus[nu.0 as usize].op_seen = true;
     }
 
     /// A load or store: a chunk on the memory block's port (a load after
@@ -2891,6 +3001,18 @@ impl Sim {
         let gid = self.next_gid;
         self.next_gid += 1;
         self.stats.invoked += 1;
+        port!(
+            self,
+            nu,
+            crate::port::PortEvent::Enter {
+                gid,
+                call: crate::port::Call {
+                    src: call.src,
+                    n: call.n
+                },
+                version: inv.version,
+            }
+        );
         let now = self.now;
         trace!(self, t => t.task_invoke(&TaskEntered {
             gid,
@@ -3012,6 +3134,10 @@ impl Sim {
 
     /// Parks the request until a slot of `why` frees.
     fn stall(&mut self, nu: NeutrinoId, req: Request, why: Stall) {
+        if self.port.is_some() && !self.nus[nu.0 as usize].stall_seen {
+            self.nus[nu.0 as usize].stall_seen = true;
+            port!(self, nu, crate::port::PortEvent::Stall(why));
+        }
         let now = self.now;
         let n = &mut self.nus[nu.0 as usize];
         n.op = Some(req);
@@ -3098,6 +3224,7 @@ impl Sim {
         for t in fx.retired {
             let n = &mut self.nus[nu.0 as usize];
             let rec = n.tasks[t.0 as usize].take().expect("retired task record");
+            port!(self, nu, crate::port::PortEvent::Retire { gid: rec.gid });
             let now = self.now;
             trace!(self, t => t.task_retire(rec.gid, now));
         }
@@ -3164,6 +3291,7 @@ impl Sim {
     fn on_ready(&mut self, nu: NeutrinoId, t: TaskId) {
         let rec = self.nus[nu.0 as usize].rec(t);
         let (gid, pe) = (rec.gid, rec.desc.pe);
+        port!(self, nu, crate::port::PortEvent::Ready { gid });
         let now = self.now;
         trace!(self, t => t.task_ready(gid, now));
         match pe {
@@ -3331,6 +3459,11 @@ impl Sim {
 
             let n = &mut self.nus[nu.0 as usize];
             n.tables.issue(t).expect("execution table slot checked");
+            port!(
+                self,
+                nu,
+                crate::port::PortEvent::Issue { gid: n.rec(t).gid }
+            );
             self.last_progress = self.now;
             let rec = n.rec_mut(t);
             let gid = rec.gid;
@@ -3670,7 +3803,12 @@ impl Sim {
         if let Some(dc) = self.depcheck.as_mut() {
             dc.task_complete(gid, &n.rec(t).desc, self.now);
         }
+        let spawn = n.rec(t).desc.opcode == OpcodeId::SPAWN;
         let fx = n.tables.complete(t);
+        // A spawn completes at the child's Return (`MsgReturn`).
+        if !spawn {
+            port!(self, nu, crate::port::PortEvent::Complete { gid });
+        }
         let now = self.now;
         trace!(self, t => t.task_complete(gid, now));
         if self.track_writers {

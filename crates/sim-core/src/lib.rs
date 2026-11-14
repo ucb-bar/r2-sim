@@ -20,6 +20,7 @@ pub(crate) mod event;
 pub mod func;
 pub mod kernels;
 pub mod plane;
+pub mod port;
 pub mod profile;
 pub mod program;
 pub mod resource;
