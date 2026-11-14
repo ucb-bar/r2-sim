@@ -17,9 +17,11 @@
 //! after it wait too, so each file keeps r2-sim's order. A task that never
 //! enters (a run that stops) is written as gid `-1`.
 //!
-//! [`check`] parses a trace by the format.
+//! [`check`] parses a trace by the format; [`replay`] replays a core's
+//! inputs into nu-model and compares its observations.
 
 pub mod check;
+pub mod replay;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};

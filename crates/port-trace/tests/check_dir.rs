@@ -3,7 +3,9 @@
 //!     PORT_TRACE_DIR=DIR cargo test -p port-trace --test check_dir -- --ignored --nocapture
 //!
 //! Every core file of run.json parses; the event counts of all cores are
-//! printed, and no task is left without a gid (`-1` in a gid field).
+//! printed, and no task is left without a gid (`-1` in a gid field). With
+//! `PORT_TRACE_REPLAY=1` each core is also replayed into nu-model
+//! ([`port_trace::replay::check`]).
 
 use port_trace::check;
 
@@ -20,6 +22,9 @@ fn a_trace_directory_parses() {
         let id = c["id"].as_u64().unwrap();
         let text = std::fs::read_to_string(dir.join(format!("core-{id}.trace"))).unwrap();
         let s = check::parse(&text).unwrap_or_else(|e| panic!("core {id}: {e}"));
+        if std::env::var_os("PORT_TRACE_REPLAY").is_some() {
+            port_trace::replay::check(&text).unwrap_or_else(|e| panic!("core {id}: {e}"));
+        }
         assert_eq!(s.core as u64, id);
         inputs += s.inputs;
         obs += s.observations;
