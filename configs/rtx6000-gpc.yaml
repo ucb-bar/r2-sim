@@ -12,16 +12,21 @@
 #   (`inflight_tail` 43: the SM's own load path after the data arrives).
 #   One GPC then reads 272.9 B per SM cycle at boost and 313.6 at base
 #   (the card 275.9 and 314), where a 276 B/cycle link rate cannot follow
-#   the clock. Latency 54 cycles (two thirds of the 81 per direction of
-#   fabric latency, rtx6000-sm.yaml). The control link: 64 B/cycle,
-#   latency 54 as the data link.
+#   the clock. A read that misses in the L2 is held for a hit's round
+#   trip (`round_trip_hit`): on the card one GPC reads at the same rate with
+#   every line missing as with every line in the L2 (272.5 against 272.6 B
+#   per SM cycle, L2 hit 0.02 % in the miss case), so its limit ends at the
+#   L2, whose own miss handling covers the GDDR7 latency. Latency 54
+#   cycles (two thirds of the 81 per direction of fabric latency,
+#   rtx6000-sm.yaml). The control link: 64 B/cycle, latency 54 as the
+#   data link.
 # * No copy engine: SM transfers are the SMs' own (rtx6000-sm.yaml).
 
 fabric:
   - {name: clsbus, topology: xbar, bw_bytes: 512, beat_bytes: 32}
   - {name: clcbus, topology: xbar, bw_bytes: 64, control: true}
   - {name: clsbus_to_sbus, topology: link, from: $this.clsbus, to: $parent.sbus, beat_bytes: 32, latency: 54,
-     inflight_bytes: 97100, inflight_hold: round_trip, inflight_tail: 43}
+     inflight_bytes: 97100, inflight_hold: round_trip_hit, inflight_tail: 43}
   - {name: clcbus_to_cbus, topology: link, from: $this.clcbus, to: $parent.cbus, bw_bytes: 64, latency: 54, control: true}
 memory:
   - {name: sync, type: sync, addr: [[0x10000000, 0x11000000]]}

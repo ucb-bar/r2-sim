@@ -365,6 +365,28 @@ fn a_round_trip_load_holds_from_its_request_to_its_data() {
 /// four SMs, each with an SMEM, a link of 1024 B/cycle and latency 10 to
 /// the gpc's bus, and a DMA engine of latency 50 and 64 transfers.
 fn gpc(l2: u64, pool: u64, tail: u64) -> Built {
+    gpc_with(l2, pool, tail, "round_trip", None)
+}
+
+/// [`gpc`] with the pool's hold `hold`; with `dram` (its latency), the L2
+/// is two slices that cache an HBM of two channels of 4096 B/cycle, and the
+/// root has a DMA engine for the cache's write-backs.
+fn gpc_with(l2: u64, pool: u64, tail: u64, hold: &str, dram: Option<u64>) -> Built {
+    // The cache's write-backs take an engine of the root.
+    let root_compute = match dram {
+        None => "",
+        Some(_) => "  compute:\n    - {name: dma, type: dma, latency: 4, master: [$this.sbus]}\n",
+    };
+    let root_memory = match dram {
+        None => format!(
+            "    - {{name: l2, type: scratch, addr: [[0x100000, 0x200000]], bw_bytes: 4096, latency: {l2}, slave: $this.sbus}}"
+        ),
+        Some(lat) => format!(
+            "    - {{name: l2, type: scratch, addr: [[0x100000, 0x200000]], banks: 2, bw_bytes: 4096, latency: {l2}, slave: $this.sbus,
+       cache: {{of: $this.hbm, line_bytes: 256}}}}
+    - {{name: hbm, type: dram, addr: [[0x400000, 0x800000]], banks: 2, bw_bytes: 4096, latency: {lat}, slave: $this.sbus}}"
+        ),
+    };
     let sm = |i: u32| {
         format!(
             "        - name: sm{i}
@@ -392,15 +414,15 @@ device:
     - {{name: sbus}}
     - {{name: cbus, control: true}}
   memory:
-    - {{name: l2, type: scratch, addr: [[0x100000, 0x200000]], bw_bytes: 4096, latency: {l2}, slave: $this.sbus}}
+{root_memory}
     - {{name: sync, type: sync, addr: [[0xF00000, 0x1000000]]}}
-  neutrino: {{c_invoke: 0, c_base: 0, c_dep: 0, c_word: 0}}
+{root_compute}  neutrino: {{c_invoke: 0, c_base: 0, c_dep: 0, c_word: 0}}
   children:
     - name: gpc0
       fabric:
         - {{name: clsbus}}
         - {{name: clcbus, control: true}}
-        - {{name: clsbus_to_sbus, topology: link, from: $this.clsbus, to: $parent.sbus, latency: 20, inflight_bytes: {pool}, inflight_hold: round_trip, inflight_tail: {tail}}}
+        - {{name: clsbus_to_sbus, topology: link, from: $this.clsbus, to: $parent.sbus, latency: 20, inflight_bytes: {pool}, inflight_hold: {hold}, inflight_tail: {tail}}}
         - {{name: clcbus_to_cbus, topology: link, from: $this.clcbus, to: $parent.cbus, bw_bytes: 128, control: true}}
       memory:
         - {{name: sync, type: sync, addr: [[0xF00000, 0x1000000]]}}
@@ -420,8 +442,13 @@ const GPC_POOL: &str = "root.gpc0.clsbus_to_sbus.inflight";
 /// `n` reads of 1 KiB from the L2 into each SM's SMEM by its engine, all
 /// issued at once, with a pool tail of `tail`; the run and the bytes read.
 fn gpc_reads(l2: u64, pool: u64, tail: u64, n: u64) -> (Stats, u64) {
-    let b = gpc(l2, pool, tail);
-    let l2_base = b.memory("root.l2").base;
+    gpc_reads_of(gpc(l2, pool, tail), "root.l2", n)
+}
+
+/// `n` reads of 1 KiB from memory `mem` of `b` into each SM's SMEM by its
+/// engine, all issued at once; the run and the bytes read.
+fn gpc_reads_of(b: Built, mem: &str, n: u64) -> (Stats, u64) {
+    let l2_base = b.memory(mem).base;
     let op = b.sim.profiles().lookup("dma").unwrap();
     let mut work = Vec::new();
     for i in 0..4u64 {
@@ -525,6 +552,34 @@ fn a_pool_tail_extends_the_round_trip_hold_to_the_data_s_use() {
 }
 
 #[test]
+fn a_round_trip_hit_pool_holds_a_miss_as_a_hit() {
+    // An L2 of latency 100 that caches an HBM of latency 400 (300 more):
+    // 64 reads of 1 KiB per SM through a pool of 8 KiB, every line a miss
+    // (cold), against the same reads from the L2 itself. A round-trip
+    // pool holds a miss's bytes through the HBM's latency; a
+    // `round_trip_hit` pool holds them for a hit's round trip, so the miss
+    // stream reads at about the hit rate.
+    let rate = |hold: &str, mem: &str| {
+        let b = gpc_with(100, 8192, 0, hold, Some(400));
+        let (s, bytes) = gpc_reads_of(b, mem, 64);
+        if mem == "root.hbm" {
+            let k = s.caches[0].counts;
+            assert_eq!((k.read_hits, k.read_misses), (0, 4 * 64 * 4));
+        }
+        bytes as f64 / s.end_time as f64
+    };
+    let hit = rate("round_trip", "root.l2");
+    // The hit stream does not change with the hold.
+    assert_eq!(rate("round_trip_hit", "root.l2"), hit);
+    let (old, new) = (
+        rate("round_trip", "root.hbm"),
+        rate("round_trip_hit", "root.hbm"),
+    );
+    assert!(old < 0.6 * hit, "{old} vs {hit}");
+    assert!(new > 0.9 * hit, "{new} vs {hit}");
+}
+
+#[test]
 fn inflight_tail_needs_a_round_trip_pool() {
     let build = |link: &str| build_config(&node_text(link), ProfileRegistry::with_builtins());
     let ok = ", inflight_bytes: 512, inflight_hold: round_trip, inflight_tail: 43";
@@ -551,10 +606,11 @@ fn inflight_tail_needs_a_round_trip_pool() {
 }
 
 #[test]
-fn inflight_hold_is_link_or_round_trip_with_inflight_bytes() {
+fn inflight_hold_is_link_or_a_round_trip_with_inflight_bytes() {
     let build = |link: &str| build_config(&node_text(link), ProfileRegistry::with_builtins());
     for ok in [
         ", inflight_bytes: 512, inflight_hold: round_trip",
+        ", inflight_bytes: 512, inflight_hold: round_trip_hit",
         ", inflight_bytes: 512, inflight_hold: link",
     ] {
         if let Err(e) = build(ok) {
@@ -571,7 +627,7 @@ fn inflight_hold_is_link_or_round_trip_with_inflight_bytes() {
         .unwrap()
         .0;
     assert!(
-        e.contains("inflight_hold \"both\" is not link or round_trip"),
+        e.contains("inflight_hold \"both\" is not link, round_trip or round_trip_hit"),
         "{e}"
     );
 }

@@ -451,6 +451,10 @@ impl super::Sim {
             if let Some((ci, ch)) = self.cache_of[sblock] {
                 let line = self.caches[ci].cfg.line;
                 let a = self.caches[ci].access(sa / line, sa % line, n, ch, false);
+                // A miss's read half (`miss_read`): the channel's port, then
+                // the fill (hop 1), at whose end the slice answers.
+                let slice_latency = self.memories[self.caches[ci].cfg.slices[a.slice]].load_latency;
+                t.cached = Some((slice_latency, if a.hit { 0 } else { 1 }));
                 if a.hit {
                     let sb = self.caches[ci].cfg.slices[a.slice];
                     if let Some(h) = self.routes.read(pe, sb) {
@@ -587,6 +591,7 @@ impl super::Sim {
                 beat,
                 runs: None,
                 blocks: (cfg.slices[slice], cb),
+                cached: None,
             }),
             rate,
             latency: 0,

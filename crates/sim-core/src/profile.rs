@@ -548,6 +548,10 @@ pub struct TransferChunk {
     /// (each side of a chunk is in one block), as built: the halves are
     /// theirs until the cache moves a side to a slice.
     pub blocks: (usize, usize),
+    /// Set by the cache for a chunk whose source is in a cached memory:
+    /// the slice's latency and, on a miss, the read half's hop that fills
+    /// the line ([`crate::resource::Admit`]'s `cached`).
+    pub cached: Option<(Cycle, usize)>,
 }
 
 /// The runs of a chunk of a 2D copy, and which side is contiguous (its
@@ -1048,6 +1052,7 @@ pub(crate) fn dma_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
                                 src_contiguous: rows.src_stride == rows.bytes,
                                 dst_contiguous: rows.dst_stride == rows.bytes,
                             }),
+                            cached: None,
                             blocks: (sb, db),
                         }),
                         rate: Ratio::new(*beat * clock.num, clock.den),
@@ -1097,6 +1102,7 @@ pub(crate) fn dma_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
                 beat: *beat,
                 runs: None,
                 blocks: (sb, db),
+                cached: None,
             }),
             rate: Ratio::new(*beat * clock.num, clock.den),
             latency: *latency,

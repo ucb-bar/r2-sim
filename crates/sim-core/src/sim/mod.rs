@@ -883,6 +883,15 @@ impl Sim {
         self.res.set_pool_tail(pool, tail);
     }
 
+    /// Makes the round-trip pool of fabric link `link` in direction `ab`
+    /// hold a read that misses in a cache for a hit's round trip
+    /// (`inflight_hold: round_trip_hit`; r2sim spec Section 5.6, Rule
+    /// S5.11).
+    pub fn set_link_pool_hit(&mut self, link: usize, ab: bool) {
+        let pool = self.topo.link_pool(link, ab).expect("a link with a pool");
+        self.res.set_pool_hit(pool);
+    }
+
     /// Gives fabric link `link` a write channel per direction.
     pub fn set_link_wr(&mut self, link: usize, ab: Lane, ba: Lane) {
         self.topo.set_link_wr(link, ab, ba);
@@ -3713,6 +3722,7 @@ impl Sim {
                     read_hops: tc.read.hops.len(),
                     arrive: tc.read.hops.last().map_or(0, |h| h.latency),
                     read_after: tc.read.pool_after.is_some(),
+                    cached: tc.cached,
                 };
                 let runs = tc.runs.as_ref().map(|r| (r, tc.read.hops.len()));
                 let min = tc.runs.as_ref().map_or(0, |r| r.min_cycles);

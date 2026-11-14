@@ -611,7 +611,9 @@ struct BusSec {
     /// A data link's pool for the data in flight into its node (Section
     /// 5.4, data-path rule 7), in bytes.
     inflight_bytes: Option<Num>,
-    /// The hold of the pool: `link` (default) or `round_trip`.
+    /// The hold of the pool: `link` (default), `round_trip` or
+    /// `round_trip_hit` (a round trip in which a cache miss is held as a
+    /// hit).
     inflight_hold: Option<String>,
     /// A round-trip hold's extension past the data's arrival at the
     /// requester, in core cycles (default 0): the requester's own load path
@@ -1782,18 +1784,19 @@ impl Builder {
                         ))
                     }
                 };
-                let round_trip = match b.inflight_hold.as_deref() {
-                    None | Some("link") => false,
-                    Some("round_trip") => true,
+                let (round_trip, hit) = match b.inflight_hold.as_deref() {
+                    None | Some("link") => (false, false),
+                    Some("round_trip") => (true, false),
+                    Some("round_trip_hit") => (true, true),
                     Some(h) => {
                         return err(format!(
-                            "{lpath}: inflight_hold {h:?} is not link or round_trip"
+                            "{lpath}: inflight_hold {h:?} is not link, round_trip or round_trip_hit"
                         ))
                     }
                 };
                 if b.inflight_tail.is_some() && !round_trip {
                     return err(format!(
-                        "{lpath}: inflight_tail needs inflight_hold: round_trip"
+                        "{lpath}: inflight_tail needs inflight_hold: round_trip or round_trip_hit"
                     ));
                 }
                 self.built.sim.set_link_pool(
@@ -1805,6 +1808,9 @@ impl Builder {
                 );
                 if let Some(tail) = b.inflight_tail {
                     self.built.sim.set_link_pool_tail(index, ab, tail);
+                }
+                if hit {
+                    self.built.sim.set_link_pool_hit(index, ab);
                 }
             } else if b.inflight_hold.is_some() {
                 return err(format!("{lpath}: inflight_hold needs inflight_bytes"));

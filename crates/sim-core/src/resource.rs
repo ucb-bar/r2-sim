@@ -586,6 +586,12 @@ pub(crate) struct Pool {
     /// The hold covers the requester's round trip (`inflight_hold:
     /// round_trip`) instead of the link (rule 7).
     round_trip: bool,
+    /// A round-trip hold of a read that misses in a cache is a hit's
+    /// (`inflight_hold: round_trip_hit`): it starts a hit's latency and
+    /// request trip before the cache answers, when the line is filled
+    /// ([`Admit::cached`]); the cache's own miss handling holds the
+    /// miss's time, not the pool.
+    hit: bool,
     /// Cycles a round-trip hold lasts past the data's arrival at the
     /// requester (`inflight_tail`): the requester's own path to the data's
     /// use.
@@ -884,6 +890,14 @@ pub struct Admit {
     /// A pool crossed after the last of `read_hops` (its mark is on the
     /// next hop) belongs to the read half.
     pub read_after: bool,
+    /// A chunk whose source a cache chose (`sim::cache`): the latency of
+    /// a hit in the cache and, on a miss, the hop of the read half that
+    /// fills the line (the cache answers at the end of its window; 0 on a
+    /// hit). A `round_trip_hit` pool holds the chunk from a hit's latency
+    /// and request trip before that answer (on a hit, before its first
+    /// hop); `None`: `src_latency` and the request trip before the first
+    /// hop.
+    pub cached: Option<(Cycle, usize)>,
 }
 
 /// One demand of a compute chunk while it is co-charged.
@@ -1418,6 +1432,7 @@ impl Resources {
             resource,
             cap: bytes,
             round_trip,
+            hit: false,
             tail: 0,
             used: VecDeque::new(),
             peak: 0,
@@ -1431,6 +1446,12 @@ impl Resources {
     /// the data's arrival at the requester.
     pub fn set_pool_tail(&mut self, pool: u32, tail: Cycle) {
         self.pools[pool as usize].tail = tail;
+    }
+
+    /// Makes the round-trip holds of pool `pool` hold a cache miss for a
+    /// hit's round trip (`inflight_hold: round_trip_hit`).
+    pub fn set_pool_hit(&mut self, pool: u32) {
+        self.pools[pool as usize].hit = true;
     }
 
     /// Reserves a protocol message of `hop.amount` bytes on one hop
@@ -1663,6 +1684,8 @@ impl Resources {
             .max()
             .unwrap_or(0)
             + admit.arrive;
+        // The first hop's start (round_trip_hit: a hop's start after it).
+        let first = plan.first().map_or(0, |p| p.start);
         let mut retry: Option<(Cycle, u32)> = None;
         let mut holds: [(u32, Cycle, Cycle, u64); 4] = [(0, 0, 0, 0); 4];
         let mut n = 0;
@@ -1672,7 +1695,20 @@ impl Resources {
                 let pool = &pools[m.pool as usize];
                 let round = pool.round_trip && on_read;
                 let (back, h1) = if round {
-                    (admit.src_latency + admit.request, arrival + pool.tail)
+                    // A `round_trip_hit` pool: a hit's round trip from the
+                    // cache's answer (`answer` cycles after the first hop's
+                    // start), so a miss's channel and fill are not held.
+                    let back = match admit.cached {
+                        Some((hit, hop)) if pool.hit => {
+                            let answer = match plan.get(hop) {
+                                Some(p) if hop > 0 => p.start + p.dur - first,
+                                _ => 0,
+                            };
+                            (hit + admit.request).saturating_sub(answer)
+                        }
+                        _ => admit.src_latency + admit.request,
+                    };
+                    (back, arrival + pool.tail)
                 } else {
                     (admit.src_latency + at.saturating_sub(m.skip), h1)
                 };
