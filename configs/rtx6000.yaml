@@ -124,7 +124,10 @@ device:
     - {name: dma, type: dma, latency: 40, inflight: 64, beat_bytes: 512, master: [$this.sbus]}
   # versions: the card has no version table; 1,048,576 entries so that it
   # cannot limit a run (2026-10-15).
-  neutrino: {scoreboard: 1024, pending: 4096, execution: 4096, versions: 1048576, inbound_refs: 1024, inbound_invokes: 256, outbound_deps: 256, outbound_invokes: 64}
+  # imem_bytes: 128 KiB, so that the device image holds one SM program per
+  # stage (the SM IMEM stays at 32 KiB; 2026-11-30).
+  neutrino: {scoreboard: 1024, pending: 4096, execution: 4096, versions: 1048576, inbound_refs: 1024, inbound_invokes: 256, outbound_deps: 256, outbound_invokes: 64,
+             imem_bytes: 131072}
   children:
     - {name: gpc0, config: rtx6000-gpc.yaml}
     - {name: gpc1, config: rtx6000-gpc.yaml}
