@@ -136,21 +136,19 @@ def capacities(d: Design) -> dict:
             "drain": 4096, "opbuf": opbuf}
 
 
-def columns(bytes_: int, cols: int, width: int) -> tuple[int, int, int] | None:
-    """Macros for `bytes_` over `cols` macro columns of `width` bits:
-    (count, depth, width) or None if illegal."""
-    if not A.MIN_W <= width <= A.MAX_W:
-        return None
-    bits_col = math.ceil(bytes_ * 8 / cols)
-    depth = 1 << max(0, math.ceil(math.log2(max(1, math.ceil(bits_col / width)))))
-    depth = max(depth, A.MIN_BITS // width)
-    max_depth = A.MAX_BITS // width
-    per_col = math.ceil(depth / max_depth)
-    return cols * per_col, min(depth, max_depth), width
+def columns(bytes_: int, cols: int, width: int) -> tuple[int, A.Array] | None:
+    """Macros for `bytes_` over `cols` macro columns of `width` bits: (cols,
+    the array of one column) or None if the compiler has no shape for it.
+    A column is a bank `width` wide and bytes_ * 8 / cols / width words deep,
+    built from the cheapest macro shape (depth a power of two, stacked past
+    the compiler's deepest macro)."""
+    words = max(1, math.ceil(bytes_ * 8 / cols / width))
+    arr = A.bank(width, words)
+    return None if arr is None else (cols, arr)
 
 
 def macros(d: Design) -> dict | None:
-    """Macro inventory: name -> (count, depth, width)."""
+    """Macro inventory: name -> (columns, array per column)."""
     cap = capacities(d)
     out = {}
     out["smem"] = columns(cap["smem"], d.banks * d.subbanks, d.width)
@@ -172,25 +170,23 @@ def atlas_operand_rate(d: Design, block: int) -> float:
 
 
 # ------------------------------------------------------------------- area
-_FIT = None
 _LOGIC = None
 
 
-def fit():
-    global _FIT, _LOGIC
-    if _FIT is None:
-        _FIT, _ = A.fit_sram()
+def logic() -> dict:
+    global _LOGIC
+    if _LOGIC is None:
         _LOGIC = A.load_logic()
-    return _FIT, _LOGIC
+    return _LOGIC
 
 
 def area(d: Design) -> dict | None:
-    f, lg = fit()
+    lg = logic()
     inv = macros(d)
     if inv is None:
         return None
-    mac = {k: n * f.area(depth * w, w) for k, (n, depth, w) in inv.items()}
-    count = sum(n for n, _, _ in inv.values())
+    mac = {k: cols * arr.area for k, (cols, arr) in inv.items()}
+    count = sum(cols * arr.macros for cols, arr in inv.values())
     ncols = d.banks * d.subbanks
     lanes = LANES * MUON_CORES
     xbar = A.xbar_area(lanes, ncols, 32, d.radix, lg)
@@ -207,8 +203,10 @@ def area(d: Design) -> dict | None:
         other["muon_tmem_wiring"] = lg["k_xp"] * lanes * 32 * d.partitions
         other["tmem_arbiters"] = A.arbiter_area(3, d.tmem_cols, lg)
     total = sum(mac.values()) + xbar + sum(other.values())
+    # inventory: [macros, words, io bits] per memory, as before, plus the array's shape
     return {"total": total, "macros": mac, "macro_count": count, "xbar": xbar, "other": other,
-            "inventory": {k: list(v) for k, v in inv.items()}}
+            "inventory": {k: [cols * arr.macros, arr.macro.words, arr.macro.io, f"{cols} cols of {arr.describe()}"]
+                          for k, (cols, arr) in inv.items()}}
 
 
 # ------------------------------------------------------------ bandwidth caps

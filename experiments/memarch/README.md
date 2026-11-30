@@ -23,7 +23,8 @@ knobs ──> capacity ──> macros (count x depth x width) ──> area     (
 ```
 
 - **Bandwidth sets the macro count:** banks x subbanks macros, each `width` bits per cycle (1R1W).
-- **Capacity sets the macro depth:** the working set / macros, rounded up to a power of 2.
+- **Capacity sets the macro depth:** the working set / columns, each column built from the cheapest compiler
+  macro shape (depth a power of two, stacked past the deepest macro the compiler offers; `area.py`).
 - **Atlas** is 32x32 PEs: 2048 bf16 or 4096 fp8 MACs per cycle.
 - **Utilization** = useful MACs / (MACs per cycle x simulated cycles).
 - **Pass rule:** >= 95% on all 7 workloads.
@@ -69,8 +70,8 @@ Cheapest design >= 95% on all 7 workloads:
 
 | File | What it is |
 |---|---|
-| `params/` | SRAM area table, logic constants |
-| `area.py` | Area model |
+| `params/` | logic constants (placeholders) |
+| `area.py` | Area model: the fitted memory-compiler catalogue (two-port register files; coefficients only, the table is NDA), crossbars, logic |
 | `muonxbar.py` | Muon crossbar conflict model |
 | `archs.py` | Design knobs, capacities, assumptions |
 | `simconfig.py` | Writes the r2sim config |
