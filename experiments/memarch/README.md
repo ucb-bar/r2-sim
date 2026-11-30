@@ -71,7 +71,8 @@ Cheapest design >= 95% on all 7 workloads:
 | File | What it is |
 |---|---|
 | `params/` | logic constants (placeholders) |
-| `area.py` | Area model: the fitted memory-compiler catalogue (two-port register files; coefficients only, the table is NDA), crossbars, logic |
+| `area.py` | Area and energy model: the fitted memory-compiler catalogue (two-port register files: area, energy per access, leakage; coefficients only, the table is NDA), crossbars, logic |
+| `fit_catalogue.py` | Fits the catalogue to the compiler's quick-reference PDF; prints coefficients, writes nothing |
 | `muonxbar.py` | Muon crossbar conflict model |
 | `archs.py` | Design knobs, capacities, assumptions |
 | `simconfig.py` | Writes the r2sim config |
