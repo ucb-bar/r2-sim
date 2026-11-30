@@ -1,37 +1,35 @@
 """Area model of the SM memory architectures: SRAM macros, crossbars, logic.
 
-All constants come from params/ (sram_area.csv, logic.yaml) so they can be
-swapped without touching code. `python3 area.py` prints the SRAM fit and its
-error at every table point.
+SRAM macros are the two-port (1R1W) register files of the memory compiler
+at hand. Its quick-reference table (under NDA, not in this repository) is
+exactly linear per column mux, so the table *is* the formula below, and
+only its fitted coefficients live here (`Catalogue`; the fit is
+`python/r2sim/memsearch/fit_catalogue.py` on the memsearch branch, which
+reproduces every entry to better than 0.01 %). For a macro of `words`
+words of `io` bits with column mux `mux` (1, 2 or 4):
+
+    area = cell * words * io + col[mux] * io * mux + row[mux] * words / mux + fixed[mux]
+
+cells, a column periphery per physical column (io * mux), a row periphery
+per physical row (words / mux) and a fixed block. The compiler offers 8 to
+256 physical rows and 16 to 288 columns, so the deepest macro of 32 bits
+is 1024 words (mux 4, 32 Kbit), of 64 bits 1024 words (64 Kbit), of 128
+bits 512 words and of 256 bits 256 words; deeper arrays stack macros and
+one is active per access. Below a few Kbit the periphery dominates and the
+area per bit climbs steeply.
+
+Crossbar and logic constants come from params/logic.yaml (placeholders).
+`python3 area.py` prints the catalogue and the area per bit of the macro
+shapes the designs use.
 """
 
 from __future__ import annotations
 
-import csv
 import math
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
-
 PARAMS = Path(__file__).parent / "params"
-
-# Compiler range (two-port register file, 1R1W).
-MIN_BITS, MAX_BITS = 256, 64 * 1024
-MIN_W, MAX_W = 32, 256
-
-
-def load_table(path: Path = PARAMS / "sram_area.csv"):
-    """(kbit, width, area_per_bit) for every filled cell."""
-    rows = [r for r in path.read_text().splitlines() if r and not r.startswith("#")]
-    reader = csv.DictReader(rows)
-    pts = []
-    for r in reader:
-        kbit = float(r["kbit"])
-        for col, v in r.items():
-            if col.startswith("w") and v:
-                pts.append((kbit, int(col[1:]), float(v)))
-    return pts
 
 
 def load_logic(path: Path = PARAMS / "logic.yaml") -> dict:
@@ -45,66 +43,123 @@ def load_logic(path: Path = PARAMS / "logic.yaml") -> dict:
     return out
 
 
-@dataclass
-class SramFit:
-    """area = a*bits + b*width + c*depth + d (um^2)."""
-
-    a: float
-    b: float
-    c: float
-    d: float
-
-    def area(self, bits: int, width: int) -> float:
-        depth = bits / width
-        return self.a * bits + self.b * width + self.c * depth + self.d
-
-
-def fit_sram(pts=None) -> tuple[SramFit, list]:
-    """Least squares on relative error (each point weighted by 1/area)."""
-    pts = pts or load_table()
-    X, y = [], []
-    for kbit, w, apb in pts:
-        bits = kbit * 1024
-        X.append([bits, w, bits / w, 1.0])
-        y.append(apb * bits)
-    X, y = np.array(X), np.array(y)
-    wgt = 1.0 / y
-    coef, *_ = np.linalg.lstsq(X * wgt[:, None], y * wgt, rcond=None)
-    fit = SramFit(*coef)
-    errs = [
-        (kbit, w, apb * kbit * 1024, fit.area(kbit * 1024, w))
-        for kbit, w, apb in pts
-    ]
-    return fit, errs
-
-
-@dataclass
+# ------------------------------------------------------------------ SRAM
+@dataclass(frozen=True)
 class Macro:
-    """One SRAM macro shape: `depth` words of `width` bits."""
+    """One compiler instance: `words` words of `io` bits, column mux `mux`."""
 
-    depth: int
-    width: int
+    words: int
+    io: int
+    mux: int
+    area: float  # um^2
 
     @property
     def bits(self) -> int:
-        return self.depth * self.width
-
-    def legal(self) -> bool:
-        return MIN_W <= self.width <= MAX_W and MIN_BITS <= self.bits <= MAX_BITS
+        return self.words * self.io
 
 
-def array_macros(bits: int, width: int) -> tuple[int, Macro]:
-    """Macros of `width` bits that hold `bits`: (count, shape). The depth is a
-    power of two; bigger than 64 Kbit splits into several macros."""
-    if not MIN_W <= width <= MAX_W:
-        raise ValueError(f"macro width {width} outside {MIN_W}..{MAX_W}")
-    max_depth = MAX_BITS // width
-    depth = 1 << max(0, math.ceil(math.log2(max(1, math.ceil(bits / width)))))
-    depth = max(depth, MIN_BITS // width)
-    n = max(1, math.ceil(depth / max_depth))
-    return n, Macro(min(depth, max_depth), width)
+@dataclass(frozen=True)
+class Array:
+    """A bank's storage: `slices` macros side by side (driven together to
+    make the bank's width) times `stacks` macros in depth (one active per
+    access), all of one shape."""
+
+    slices: int
+    stacks: int
+    macro: Macro
+
+    @property
+    def macros(self) -> int:
+        return self.slices * self.stacks
+
+    @property
+    def area(self) -> float:
+        return self.macros * self.macro.area
+
+    @property
+    def bits(self) -> int:
+        return self.macros * self.macro.bits
+
+    def describe(self) -> str:
+        return f"{self.slices}x{self.stacks} of {self.macro.words}x{self.macro.io} mux{self.macro.mux}"
 
 
+@dataclass(frozen=True)
+class Catalogue:
+    """The fitted compiler (see the module docstring)."""
+
+    cell: float = 0.0907  # um^2 per bit
+    col: tuple[float, float, float] = (10.8002, 8.5322, 7.8518)  # per physical column, mux 1, 2, 4
+    row: tuple[float, float, float] = (3.9053, 3.9226, 3.9226)  # per physical row
+    fixed: tuple[float, float, float] = (464.92, 368.92, 339.50)  # per macro
+    muxes: tuple[int, int, int] = (1, 2, 4)
+    rows: tuple[int, int] = (8, 256)  # physical rows the compiler offers
+    cols: tuple[int, int] = (16, 288)  # physical columns
+    slice_bits: int = 256  # the widest slice this model uses (a power of two; the compiler goes to 288)
+
+    def macro(self, words: int, io: int) -> Macro | None:
+        """The cheapest legal macro of `words` x `io`, or None if the
+        compiler has no such shape."""
+        best = None
+        for i, mux in enumerate(self.muxes):
+            if words % mux:
+                continue
+            rows, cols = words // mux, io * mux
+            if not (self.rows[0] <= rows <= self.rows[1] and self.cols[0] <= cols <= self.cols[1]):
+                continue
+            area = self.cell * words * io + self.col[i] * cols + self.row[i] * rows + self.fixed[i]
+            if best is None or area < best.area:
+                best = Macro(words, io, mux, area)
+        return best
+
+    def max_words(self, io: int) -> int:
+        """The deepest macro of `io` bits."""
+        return max((self.rows[1] * mux for mux in self.muxes if io * mux <= self.cols[1]), default=0)
+
+    def build(self, width_bits: int, words: int) -> Array:
+        """A bank `width_bits` wide and `words` deep from the cheapest
+        arrangement of one macro shape: slices of `io` bits side by side
+        (every power of two from the compiler's narrowest column count to
+        `slice_bits`), stacked as deep as the compiler allows, the depth
+        rounded up to a power of two as the compiler's word counts are."""
+        best = None
+        io = self.cols[0]
+        while io <= self.slice_bits:
+            if io >= width_bits or width_bits % io == 0:
+                slices = max(1, -(-width_bits // io))
+                deepest = self.max_words(io)
+                if deepest:
+                    stacks = -(-words // deepest)
+                    per = max(-(-words // stacks), self.rows[0])
+                    p = 1
+                    while p < per:
+                        p *= 2
+                    macro = self.macro(p, io)
+                    if macro is not None:
+                        a = Array(slices, stacks, macro)
+                        if best is None or (a.area, a.macros) < (best.area, best.macros):
+                            best = a
+            io *= 2
+        if best is None:
+            raise ValueError(f"no macro for a bank of {width_bits} bits x {words} words")
+        return best
+
+
+CATALOGUE = Catalogue()
+MIN_W, MAX_W = CATALOGUE.cols[0], CATALOGUE.slice_bits  # bank widths this model builds
+
+
+def bank(width_bits: int, words: int) -> Array | None:
+    """The cheapest array for a bank, or None if no macro shape fits."""
+    if not MIN_W <= width_bits <= MAX_W:
+        return None
+    try:
+        return CATALOGUE.build(width_bits, words)
+    except ValueError:
+        return None
+
+
+# ----------------------------------------------------------- crossbars, logic
 def xbar_area(n_in: int, n_out: int, w: int, radix: int | None, logic: dict,
               pipelined: bool = False) -> float:
     """Crossbar of `w`-bit ports. radix None (or >= N): full crossbar."""
@@ -131,12 +186,12 @@ def arbiter_area(requesters: int, banks: int, logic: dict) -> float:
 
 
 if __name__ == "__main__":
-    fit, errs = fit_sram()
-    print(f"fit: area = {fit.a:.4f}*bits + {fit.b:.3f}*width + {fit.c:.3f}*depth + {fit.d:.1f}  (um^2)")
-    worst = 0.0
-    print(f"{'Kbit':>6} {'w':>4} {'table':>9} {'fit':>9} {'err%':>7}")
-    for kbit, w, t, f in errs:
-        e = 100 * (f - t) / t
-        worst = max(worst, abs(e))
-        print(f"{kbit:6g} {w:4d} {t:9.1f} {f:9.1f} {e:7.1f}")
-    print(f"max |err| = {worst:.1f}%  ({'OK' if worst < 10 else 'FAILS'} < 10%)")
+    c = CATALOGUE
+    print(f"catalogue: cell {c.cell} um^2/bit; per mux {c.muxes}: col {c.col}, row {c.row}, fixed {c.fixed}")
+    print(f"{'width':>6} " + " ".join(f"{d:>7}" for d in (64, 256, 1024, 4096, 16384)) + "   um^2/bit of a bank, words deep")
+    for w in (32, 64, 128, 256):
+        cells = []
+        for d in (64, 256, 1024, 4096, 16384):
+            a = bank(w, d)
+            cells.append(f"{a.area / (w * d):7.3f}" if a else f"{'-':>7}")
+        print(f"{w:6d} " + " ".join(cells) + f"   deepest macro {c.max_words(w)} words")
