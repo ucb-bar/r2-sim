@@ -113,7 +113,7 @@ def sm_yaml(p: SimPoint) -> str:
     ]
     port = f", port_bytes: {_rate(p.atlas_port)}" if p.atlas_port else ""
     lines.append(
-        f"  - {{name: atlas, type: tensor, rate: {{bf16: {p.macs}, fp8: {p.macs}}}, tile: [128, 128], "
+        f"  - {{name: atlas, type: tensor, rate: {{bf16: {p.macs}, fp8: {p.macs}, mxfp4: {p.macs}}}, tile: [128, 128], "
         f"quantize: none, operand_reuse: none, acc_buffer: {p.acc_buffer}, beat_bytes: 4096{port}, inflight: 2, "
         "master: [$this.lbus, $this.tbus]}"
     )
