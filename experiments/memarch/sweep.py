@@ -54,6 +54,11 @@ def run_one(job: tuple[str, simconfig.SimPoint, dict]) -> tuple[str, dict]:
     return key, out
 
 
+def smem_one(job):
+    d, wl = job
+    return archs.smem_eff(d, wl)
+
+
 def run_all(jobs: dict, n: int) -> dict:
     """jobs: key -> (SimPoint, kernel point); returns key -> result."""
     items = [(k, sp, kp) for k, (sp, kp) in jobs.items()]
@@ -65,6 +70,11 @@ def run_all(jobs: dict, n: int) -> dict:
             if (i + 1) % 500 == 0:
                 print(f"  {i + 1}/{len(items)} runs, {time.time() - t:.0f}s", file=sys.stderr)
     return out
+
+
+def smem_eff(ev: dict, wl: str) -> dict | None:
+    d = ev["design"]
+    return archs.smem_eff(d, wl) if archs.SMEM_CONFLICTS and d.option in "BC" else None
 
 
 def util(res: dict, kp: dict, macs: int) -> float | None:
@@ -84,7 +94,10 @@ def main(argv=None) -> int:
     ap.add_argument("--stage2-min", type=float, default=0.0)
     ap.add_argument("--jobs", type=int, default=64)
     ap.add_argument("--limit", type=int, default=0, help="designs per (option, P, dtype), cheapest first (0: all)")
+    ap.add_argument("--workloads", nargs="+", default=["attn"] + STAGE2,
+                    help="the first runs on every design (stage 1), the rest on those reaching --stage2-min")
     a = ap.parse_args(argv)
+    first, rest = a.workloads[0], a.workloads[1:]
 
     t0 = time.time()
     designs, pruned = [], {}
@@ -107,6 +120,20 @@ def main(argv=None) -> int:
                 designs += group[: a.limit] if a.limit else group
     print(f"{len(designs)} designs to simulate; pruned {pruned}; {time.time() - t0:.0f}s", file=sys.stderr)
 
+    # smem conflict efficiencies of B and C (smemconf), in parallel.
+    if archs.SMEM_CONFLICTS:
+        todo = {}
+        for ev in designs:
+            d = ev["design"]
+            if d.option in "BC":
+                for wl in a.workloads:
+                    todo.setdefault(archs.smem_key(d, wl), (d, wl))
+        print(f"smem conflict model: {len(todo)} unique points", file=sys.stderr)
+        with ProcessPoolExecutor(a.jobs) as ex:
+            for k, e in zip(todo, ex.map(smem_one, todo.values(), chunksize=8)):
+                archs.SMEM_EFF[k] = e
+        print(f"smem conflict model done; {time.time() - t0:.0f}s", file=sys.stderr)
+
     # Stage 1: attention, and each kernel point's ideal ceiling.
     def jobs_for(evs, workloads):
         jobs, refs = {}, []
@@ -122,24 +149,24 @@ def main(argv=None) -> int:
         return jobs, refs
 
     results = {}
-    jobs, refs1 = jobs_for(designs, ["attn"])
+    jobs, refs1 = jobs_for(designs, [first])
     print(f"stage 1: {len(jobs)} unique runs", file=sys.stderr)
     results.update(run_all(jobs, a.jobs))
     for ev, wl, ideal, k, kp in refs1:
         ev.setdefault("runs", {})[wl + ("_ideal" if ideal else "")] = {
-            **results[k], "util": util(results[k], kp, ev["design"].macs), "kernel": kp}
-    passing = [ev for ev in designs if (ev["runs"]["attn"].get("util") or 0) >= a.stage2_min]
-    print(f"stage 1 done: {len(passing)} designs reach {a.stage2_min} on attention; {time.time() - t0:.0f}s",
+            **results[k], "util": util(results[k], kp, archs.sim_macs(ev["design"])), "kernel": kp, "smem_eff": smem_eff(ev, wl)}
+    passing = [ev for ev in designs if (ev["runs"][first].get("util") or 0) >= a.stage2_min]
+    print(f"stage 1 done: {len(passing)} designs reach {a.stage2_min} on {first}; {time.time() - t0:.0f}s",
           file=sys.stderr)
 
     # Stage 2: GEMMs and the background Muon workloads.
-    jobs, refs2 = jobs_for(passing, STAGE2)
+    jobs, refs2 = jobs_for(passing, rest)
     jobs = {k: v for k, v in jobs.items() if k not in results}
     print(f"stage 2: {len(jobs)} unique runs", file=sys.stderr)
     results.update(run_all(jobs, a.jobs))
     for ev, wl, ideal, k, kp in refs2:
         ev["runs"][wl + ("_ideal" if ideal else "")] = {
-            **results[k], "util": util(results[k], kp, ev["design"].macs), "kernel": kp}
+            **results[k], "util": util(results[k], kp, archs.sim_macs(ev["design"])), "kernel": kp, "smem_eff": smem_eff(ev, wl)}
 
     a.out.parent.mkdir(parents=True, exist_ok=True)
     with open(a.out, "w") as f:

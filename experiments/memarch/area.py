@@ -222,6 +222,45 @@ def xbar_area(n_in: int, n_out: int, w: int, radix: int | None, logic: dict,
     return area
 
 
+@dataclass(frozen=True)
+class Xbar:
+    """One port crossbar: n inputs x m outputs of w bits, `dirs` directions
+    (1: one way, 2: separate read and write networks), radix None = full."""
+
+    name: str
+    n: int
+    m: int
+    w: int
+    dirs: int = 1
+    radix: int | None = None
+    copies: int = 1
+    slice: int = 0            # bits per slice (bit-sliced into w / slice grids); 0: unsliced
+
+    def _k(self, logic: dict) -> float:
+        s = int(logic.get("xbar_slice_bits", 0)) or self.slice
+        return self.w / s if s and s < self.w else 1.0
+
+    def wire_area(self, logic: dict) -> float:
+        """Wire grid, um^2 per direction: (n w p) x (m w p) / k for a full
+        crossbar; a multistage one: its r x r switch grids (inter-stage
+        shuffle wiring not counted)."""
+        p, k = logic["wire_pitch_um"], self._k(logic)
+        n = max(self.n, self.m)
+        if self.radix is None or self.radix >= n:
+            return self.n * self.m * (self.w * p) ** 2 / k
+        stages = math.ceil(math.log(n, self.radix) - 1e-9)
+        return stages * math.ceil(n / self.radix) * (self.radix * self.w * p) ** 2 / k
+
+    def area(self, logic: dict) -> float:
+        return self.copies * self.dirs * max(self.wire_area(logic),
+                                             xbar_area(self.n, self.m, self.w, self.radix, logic))
+
+    def pj_per_bit(self, logic: dict) -> float:
+        """Energy of one bit through it: a wire (n + m) w p long."""
+        length_mm = (self.n + self.m) * self.w * logic["wire_pitch_um"] / self._k(logic) / 1000
+        return length_mm * logic["wire_pj_per_bit_mm"]
+
+
 def rotator_area(lanes: int, w: int, logic: dict) -> float:
     """Log-depth barrel rotator / XOR swizzle on a port of `lanes` x `w` bits:
     log2(lanes) stages of one MUX2 per bit."""

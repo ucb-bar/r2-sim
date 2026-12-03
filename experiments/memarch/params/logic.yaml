@@ -7,3 +7,11 @@ placeholder: true
 k_xp: 0.40     # um^2 per crosspoint-bit (MUX2 placeholder)
 k_reg: 1.00    # um^2 per register bit (DFF placeholder)
 k_arb: 10.0    # um^2 per arbiter request input (placeholder)
+# Crossbar wires (area.Xbar): every port is a grid of wires, inputs one
+# way, outputs the other: area = N M W^2 p^2 per direction (sides N W p and
+# M W p), the larger of that and the mux logic above. Energy per bit
+# traversed: a wire (N + M) W p long at wire_pj_per_bit_mm. Bit-slicing a
+# port into slices of s bits divides both by W / s.
+wire_pitch_um: 0.1          # routing-layer pitch (rule of thumb)
+wire_pj_per_bit_mm: 0.1     # ~0.2 fF/um (0.05-0.1 pJ/bit/mm)
+xbar_slice_bits: 0          # 0: each port's own slicing (archs.ports); N: force N-bit slices everywhere
