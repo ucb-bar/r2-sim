@@ -55,13 +55,15 @@ class Point:
     sm_ops: int = 8
     bg: int = 0
     ks: int = 0
+    bdtype: str = ""          # element type of B ("" = dtype)
 
 
 def params_block(p: Point) -> bytes:
     vals = [MODES.index(p.mode), DTYPES[p.dtype], p.m, p.n, p.k, p.tm, p.tn, p.bm, p.bn, p.kc,
             MEMS[p.opmem], MEMS[p.accmem], p.epi_ops, p.tasks, p.ops, p.bytes_in, p.bytes_out,
-            MEMS[p.mmem], p.cores, p.qblocks, p.kvblocks, p.d, p.sm_ops, p.bg, p.ks]
-    return struct.pack("<25I", *vals)
+            MEMS[p.mmem], p.cores, p.qblocks, p.kvblocks, p.d, p.sm_ops, p.bg, p.ks,
+            DTYPES[p.bdtype or p.dtype]]
+    return struct.pack("<26I", *vals)
 
 
 def check(p: Point) -> None:

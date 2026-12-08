@@ -10,9 +10,11 @@ Layout of the SM (offsets in its own space):
   tmem  0x1000000 .. 0x1100000   (1 MiB range, same)
   hbm   0x10000000 .. 0x50000000 (ideal: no latency, 1 MiB/cycle)
 
-Buses: lbus holds smem, hbm, Atlas, DMA; tbus holds tmem (Atlas and DMA
-master it too). Each Muon core w masters two buses of its own: ms<w>, linked
-to lbus (its crossbar port into smem: lanes x 4 B x pattern efficiency), and
+Buses: lbus holds smem, hbm, Atlas, DMA; tbus holds tmem (Atlas masters
+it). The DMA reaches tmem over the cluster bus clbus, linked to tbus at
+cluster_bus B/cycle: DMA <-> smem and HBM is ideal, tmem <-> DMA (finished
+tiles to HBM, Atlas outputs to smem) is not. Each Muon core w masters two
+buses of its own: ms<w>, linked to lbus (its crossbar port into smem: lanes x 4 B x pattern efficiency), and
 mt<w>, linked to tbus (its fixed lane partition of tmem).
 """
 
@@ -74,6 +76,8 @@ class SimPoint:
     # DMA: in flight and beat (wide: the memory write port limits it).
     dma_inflight: int = 8
     dma_beat: int = 4096
+    # Cluster bus: B/cycle between tmem (accumulator) and the DMA.
+    cluster_bus: int = 64
 
 
 def _rate(x: float) -> str:
@@ -92,6 +96,8 @@ def sm_yaml(p: SimPoint) -> str:
         "  - {name: smcbus, topology: xbar, bw_bytes: 8, beat_bytes: 8, control: true}",
         "  - {name: lbus, topology: xbar}",
         "  - {name: tbus, topology: xbar}",
+        "  - {name: clbus, topology: xbar}",
+        f"  - {{name: cl_tmem, topology: link, from: $this.clbus, to: $this.tbus, bw_bytes: {_rate(p.cluster_bus)}, wr_bytes: {_rate(p.cluster_bus)}, beat_bytes: 4}}",
         "  - {name: smsbus_to_sbus, topology: link, from: $this.smsbus, to: $parent.sbus, bw_bytes: 128, wr_bytes: 128, latency: 10}",
         "  - {name: smcbus_to_cbus, topology: link, from: $this.smcbus, to: $parent.cbus, bw_bytes: 8, beat_bytes: 8, latency: 10, control: true}",
     ]
@@ -123,7 +129,7 @@ def sm_yaml(p: SimPoint) -> str:
             f"beat_bytes: 4, master: [$this.ms{w}, $this.mt{w}]}}"
         )
     lines += [
-        f"  - {{name: dma, type: dma, latency: 0, inflight: {p.dma_inflight}, beat_bytes: {p.dma_beat}, master: [$this.lbus, $this.tbus]}}",
+        f"  - {{name: dma, type: dma, latency: 0, inflight: {p.dma_inflight}, beat_bytes: {p.dma_beat}, master: [$this.lbus, $this.clbus]}}",
         f"neutrino: {NEUTRINO[:-1]}, c_invoke: 8, master: [$this.smcbus, $this.lbus, $this.smsbus]}}",
     ]
     return "\n".join(lines) + "\n"

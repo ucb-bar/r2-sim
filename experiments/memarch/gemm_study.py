@@ -26,7 +26,7 @@ import archs  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 WL = ["square", "skinny", "kheavy"]
-DTYPES = ["bf16", "fp8", "fp4"]
+DTYPES = ["bf16", "fp8", "fp4", "fp8xfp4", "bf16xfp4"]
 
 
 def load(path: Path) -> list[dict]:
@@ -79,7 +79,7 @@ def main(argv=None) -> int:
     # Same memory design, three element widths (kc = 256 is valid for all).
     same = defaultdict(dict)
     for r in rows:
-        if r["d"]["kc"] == 256:
+        if r["d"]["kc"] == 256 and r["d"]["dtype"] in ("bf16", "fp8", "fp4"):
             key = tuple((k, v) for k, v in r["d"].items() if k not in ("macs", "dtype"))
             same[key][r["d"]["dtype"]] = r
     trip = [m for m in same.values() if len(m) == 3]
@@ -91,7 +91,7 @@ def main(argv=None) -> int:
               f"|diff| > 1%: {sum(abs(x) > 0.01 for x in dif)}")
 
     # Pareto: worst of the three GEMMs vs area, one panel per dtype.
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.6), sharey=True)
+    fig, axes = plt.subplots(1, len(DTYPES), figsize=(5 * len(DTYPES), 4.6), sharey=True)
     for ax, dt in zip(axes, DTYPES):
         analyze.panel(ax, by[dt], lambda r: r["min"], f"{dt}, {archs.MACS[dt]} MAC/cycle: worst of 3 GEMMs", True)
         ax.set_xlabel("Area (k µm²)", color=analyze.INK2, fontsize=10)

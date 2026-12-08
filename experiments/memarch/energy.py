@@ -56,7 +56,7 @@ def traffic(d: archs.Design, wl: str) -> list[tuple[str, str, float, str, str]]:
         if mem == "smem":
             port = "muon_smem" if d.option == "A" else ("atlas_smem" if rw == "rd" else "dma_smem")
         else:
-            port = "atlas_tmem" if rw == "rd" or d.option == "C" else "dma_tmem"
+            port = "atlas_tmem" if rw == "rd" or d.option in "BC" else "dma_tmem"
         out.append((mem, rw, v / d.macs, "row", port))
     if wl in archs.BG_WORKLOADS:
         r, w = archs.PATTERN_OF[wl]

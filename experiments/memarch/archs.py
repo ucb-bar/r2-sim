@@ -39,8 +39,19 @@ D = 128                   # attention head dim
 KV = 128                  # attention key block
 SM_OPS = 8                # softmax lane-ops per element of S
 MAX_MACROS = 128          # hard limit: total macros < 128
-MACS = {"bf16": 2048, "fp8": 4096, "fp4": 8192}   # Atlas: 32x32 PEs, 2 bf16, 4 fp8 or 8 fp4 MACs per PE per cycle
+# dtype "a" (A and B the same) or "axb" (activations A x weights B, e.g. fp8xfp4).
+MACS = {"bf16": 2048, "fp8": 4096, "fp4": 8192,   # Atlas: 32x32 PEs, 2 bf16, 4 fp8 or 8 fp4 MACs per PE per cycle
+        "fp8xfp4": 4096, "bf16xfp4": 2048}        # mixed: the slower operand's rate (as r2sim)
 ELEM = {"bf16": 2, "fp8": 1, "fp4": 17 / 32}      # bytes per element (fp4: mxfp4, 4 bits + 1 scale byte per 32, as r2sim)
+
+
+def operand_types(dtype: str) -> tuple[str, str]:
+    """(A type, B type) of a dtype name."""
+    a, _, b = dtype.partition("x")
+    return a, b or a
+
+
+B_ACC = True              # B keeps a 2-tile accumulator memory beside Atlas (Atlas-only, no Muon port): the baseline
 GEMM_ONLY = True          # GEMM study: capacity = the GEMM working set; no attention, no Muon workloads
 # Atlas dataflow. "inner": B stationary in the PEs (32 rows x MACs-per-PE
 # k-steps x 32 columns), A rows stream through, each column reduces KS
@@ -48,16 +59,17 @@ GEMM_ONLY = True          # GEMM study: capacity = the GEMM working set; no atte
 # array). "outer": output stationary 32x32 block, A and B broadcast.
 FLOW = "inner"
 ARRAY_N = 32                         # array columns (outputs per A row per pass)
-KS = {"bf16": 64, "fp8": 128, "fp4": 256}   # inner: k-steps reduced per pass (32 rows x MACs per PE)
+KS = {"bf16": 64, "fp8": 128, "fp4": 256, "fp8xfp4": 128, "bf16xfp4": 64}   # inner: k-steps reduced per pass (32 rows x MACs per PE)
 MUON_LOAD = 0.5           # background Muon work: this fraction of its ideal smem port over the GEMM
 BG_TASK = 16 << 10        # bytes in (and out) of one background Muon task
 ASSUMPTIONS = [
     f"Muon: {MUON_CORES} cores x {LANES} lanes, {WORD} B per lane access, {MUON_OPS} lane-ops/cycle per core",
-    f"Atlas dataflow {FLOW}: " + ("B stationary in the PEs (64 bf16 / 128 fp8 k x 32 columns, double-buffered, "
-    "8 KiB, not counted in area); A rows stream; every pass writes a 32-wide partial C row (fp32) to the "
-    "accumulator memory (TMEM in A and C, smem in B); no accumulator in the array" if FLOW == "inner" else
+    f"Atlas dataflow {FLOW}: " + ("B stationary in the PEs (64 bf16 / 128 fp8 / 256 fp4 k x 32 columns, "
+    "double-buffered, not counted in area); A rows stream; every pass writes a 32-wide partial C row (fp32) to the "
+    "accumulator memory (TMEM in A and C, a 2-tile accumulator in B with B_ACC, else smem)" if FLOW == "inner" else
     f"output stationary 32x32 block; in-array accumulator {ACC_ARRAY} B, not counted in area"),
-    f"fp8 runs at the same MAC rate as bf16 (bytes halve)",
+    "MAC rate: 2048 bf16, 4096 fp8, 8192 fp4 (mxfp4, 17/32 B per element); a mixed A x B (fp8xfp4, "
+    "bf16xfp4) runs at the slower operand's rate",
     f"TMEM macros {TMEM_W} b wide; Atlas-local operand buffers {OPBUF_W} b wide",
     f"Muon scratch {MUON_SCRATCH // 1024} KiB in smem; attention head dim {D}, key block {KV}, softmax {SM_OPS} lane-ops/element",
     "smem bandwidth = R x S macros x width/8 per cycle, read and write separate (1R1W)",
@@ -66,6 +78,8 @@ ASSUMPTIONS = [
     "Muon TMEM access: one partition per core per cycle: min(lanes x 4, TMEM/partitions)",
     "Atlas operand reuse over a block > 32x32 needs an Atlas-local double-buffered operand buffer 2 (bm+bn) kc b",
     "HBM ideal (no latency, unlimited); DMA writes still charge the on-SM write ports",
+    "Finished tiles stay in the accumulator; the DMA drains them to HBM over the cluster bus "
+    "(tmem <-> DMA, 64 B/cycle; DMA <-> smem ideal). No output tiles in smem",
     "Arbitration: first-come per task chunk in r2-sim; in the smem conflict model (B, C) Atlas first, others rotating",
     f"Atlas 32x32 PEs: {MACS['bf16']} bf16 or {MACS['fp8']} fp8 MACs per cycle; "
     + ("operand reuse: A over 32 columns, B over the tile's rows" if FLOW == "inner" else "operand-reuse block 32x32"),
@@ -101,18 +115,34 @@ class Design:
 
     @property
     def b(self) -> float:
-        return ELEM[self.dtype]
+        """Bytes per element when A and B match (attention, Muon paths)."""
+        a, b = operand_types(self.dtype)
+        assert a == b, f"{self.dtype}: use ba / bb"
+        return ELEM[a]
+
+    @property
+    def ba(self) -> float:
+        return ELEM[operand_types(self.dtype)[0]]
+
+    @property
+    def bb(self) -> float:
+        return ELEM[operand_types(self.dtype)[1]]
 
     def label(self) -> str:
         r = "full" if self.radix is None else f"r{self.radix}"
         s = f"{self.option} P{self.macs} {self.dtype} {self.banks}x{self.subbanks}x{self.width}b {r}{' xor' if self.swizzle else ''} kc{self.kc} blk{self.block} q{self.qr}"
         if self.option in "BC":
             s += f" Wa{self.atlas_port}" + (" hibank" if self.layout == "banked" else "")
-        if self.option in "AC":
+        if self.option in "AC" or (self.option == "B" and B_ACC):
             s += f" acc{self.n_acc} p{self.partitions} tc{self.tmem_cols}"
         if self.tm:
             s += f" t{self.tm}x{self.tn}"
         return s
+
+
+def has_acc(d: "Design") -> bool:
+    """Partial sums in an accumulator memory beside Atlas ("tmem"): C, A, and B with B_ACC."""
+    return d.option in "AC" or (d.option == "B" and B_ACC)
 
 
 # ------------------------------------------------------------ workload shapes
@@ -140,7 +170,7 @@ def gemm_tile(d: Design) -> int | None:
 # ----------------------------------------------------------------- capacities
 def capacities(d: Design) -> dict:
     """Bytes each memory must hold (max over the attention and GEMM working sets)."""
-    b, kc = d.b, d.kc
+    b, kc = d.ba, d.kc
     qr = d.qr
     if d.tm:
         tm, tn = d.tm, d.tn
@@ -150,13 +180,15 @@ def capacities(d: Design) -> dict:
     att_acc = (2 * qr * KV + qr * D) * 4                         # S x2, O (fp32)
     if GEMM_ONLY:
         att_ops = att_acc = 0
-    gemm_ops = 2 * (tm + tn) * kc * b                            # two stages of A and B chunks
+    gemm_ops = 2 * (tm * d.ba + tn * d.bb) * kc                  # two stages of A and B chunks
     gemm_acc = 2 * tm * tn * 4                                   # two tiles of fp32 partials
-    gemm_out = 2 * tm * tn * 2
+    # Finished tiles stay in the accumulator and the DMA drains them to HBM
+    # over the cluster bus: no smem copy. Without an accumulator, two in smem.
+    gemm_out = 0 if has_acc(d) else 2 * tm * tn * 2
     opbuf = 2 * (2 * d.block) * kc * b if d.block > 32 else 0
     if d.option == "A":
         return {"tmem": max(att_ops, gemm_ops) + d.n_acc * 4096, "smem": MUON_SCRATCH + gemm_out, "opbuf": opbuf}
-    if d.option == "C":
+    if has_acc(d):   # B and C: operands in smem, partial tiles in the accumulator / TMEM
         return {"smem": max(att_ops, gemm_ops) + gemm_out + MUON_SCRATCH, "tmem": d.n_acc * 4096, "opbuf": opbuf}
     # B: everything in smem; the GEMM tile of its plan.
     out = {"smem": max(att_ops + att_acc, gemm_ops + gemm_acc + gemm_out) + MUON_SCRATCH, "opbuf": opbuf}
@@ -212,7 +244,7 @@ def ks_of(d: Design) -> int:
 def operand_bpm(d: Design, rows: int, bl: int) -> float:
     """Bytes of A and B per MAC: each A element feeds bn MACs, each B element bm."""
     bm, bn = mm_block(d, rows, bl)
-    return d.b * (1 / bn + 1 / bm)
+    return d.ba / bn + d.bb / bm
 
 
 def partial_bytes(d: Design, k: int, outputs: int, held: bool = False) -> float:
@@ -250,12 +282,18 @@ def ports(d: Design) -> dict:
     if d.option in "BC":
         slots = max(1, min(ncols, d.atlas_port * 8 // d.width))
         per = max(1, ncols // slots)
-        out["atlas_smem"] = A.Xbar("atlas_smem", per, 1, d.width, 2 if d.option == "B" else 1, copies=slots,
+        out["atlas_smem"] = A.Xbar("atlas_smem", per, 1, d.width, 1 if has_acc(d) else 2, copies=slots,
                                    slice=d.width)
-        out["dma_smem"] = A.Xbar("dma_smem", 1, per, d.width, 1, copies=slots, slice=d.width)
-    if d.option in "AC":
-        tc = d.tmem_cols
+        # DMA <-> smem, both directions: operands in, smem results out to HBM.
+        out["dma_smem"] = A.Xbar("dma_smem", 1, per, d.width, 2, copies=slots, slice=d.width)
+    tc = d.tmem_cols
+    if has_acc(d):
         out["atlas_tmem"] = A.Xbar("atlas_tmem", 1, 1, TMEM_W, 2, copies=tc, slice=TMEM_W)
+    if has_acc(d) and d.option in "BC":
+        # The accumulator's port onto the cluster bus (DMA, SimPoint.cluster_bus
+        # B/cycle): finished tiles to HBM and, in B, Atlas outputs to smem.
+        out["dma_tmem"] = A.Xbar("dma_tmem", 1, 1, TMEM_W, 1, copies=tc, slice=TMEM_W)
+    if d.option in "AC":
         out["muon_tmem"] = A.Xbar("muon_tmem", tc // d.partitions, max(1, LANES * 32 // TMEM_W), TMEM_W, 2,
                                   copies=MUON_CORES, slice=32)
     if d.option == "A":
@@ -277,7 +315,7 @@ def area(d: Design) -> dict | None:
     if d.swizzle:
         # per lane: XOR log2(macros) address bits (a MUX2-sized gate each, both read and write)
         other["addr_xor"] = lg["k_xp"] * lanes * 2 * max(1, math.ceil(math.log2(ncols)))
-    if d.option in "AC":
+    if has_acc(d):
         other["tmem_arbiters"] = A.arbiter_area(3, d.tmem_cols, lg)
     xbar = sum(xb.values())
     total = sum(mac.values()) + xbar + sum(other.values())
@@ -310,10 +348,10 @@ def workload_eff(d: Design, workload: str) -> float:
 
 def caps(d: Design, workload: str = "attn") -> dict:
     smem = d.banks * d.subbanks * d.width / 8
-    tmem = d.tmem_cols * TMEM_W / 8 if d.option in "AC" else 0
+    tmem = d.tmem_cols * TMEM_W / 8 if has_acc(d) else 0
     c = {"smem_rd": smem, "smem_wr": smem, "tmem_rd": tmem, "tmem_wr": tmem,
          "muon_smem": LANES * WORD * workload_eff(d, workload),
-         "muon_tmem": min(LANES * WORD, tmem / d.partitions) if tmem else 0}
+         "muon_tmem": min(LANES * WORD, tmem / d.partitions) if tmem and d.option in "AC" else 0}
     if d.option in "BC":
         c["atlas_port"] = d.atlas_port
     return c
@@ -329,7 +367,7 @@ def valid(d: Design) -> str | None:
         return "B keeps 2 tiles: block 32"
     if not GEMM_ONLY and attn_rows(d) is None:
         return "attention block does not fit (TMEM) or is below the reuse block"
-    if d.option in "AC" and (2 * d.tm * d.tn * 4 > d.n_acc * 4096 if d.tm else gemm_tile(d) is None):
+    if has_acc(d) and (2 * d.tm * d.tn * 4 > d.n_acc * 4096 if d.tm else gemm_tile(d) is None):
         return "TMEM too small for the GEMM working set"
     if not GEMM_ONLY and (D % d.kc or KV % d.kc):
         return "kc must divide 128 for attention"
@@ -355,7 +393,7 @@ def demands_attn(d: Design) -> tuple[dict, float, float]:
     s_out, s_in_muon = qr * KV * 4, qr * KV * 4
     p_out, dma = qr * KV * b, 2 * KV * D * b
     opm = "tmem" if d.option == "A" else "smem"
-    acm = "smem" if d.option == "B" else "tmem"
+    acm = "tmem" if has_acc(d) else "smem"
     dem = {f"{opm}_rd": opr, f"{opm}_wr": p_out + dma}
     dem[f"{acm}_rd"] = dem.get(f"{acm}_rd", 0) + s_part + o_part + s_in_muon
     dem[f"{acm}_wr"] = dem.get(f"{acm}_wr", 0) + s_part + o_part + s_out
@@ -402,17 +440,16 @@ def gemm_shape(d: Design, kind: str, tile: int | None = None) -> tuple[int, int,
 def demands_gemm(d: Design, kind: str, tile: int | None = None) -> dict:
     m, n, k = GEMMS[kind]
     tm, tn, bl = gemm_shape(d, kind, tile)
-    b = d.b
     per_mac = 1 / d.macs                            # cycles per MAC
     opr = operand_bpm(d, tm, bl) / per_mac           # bytes per cycle
     blocks = (tm // bl) * (tn // bl)
     spill = partial_bytes(d, k, m * n, held=blocks <= 2 and blocks * bl * bl * 4 <= ACC_ARRAY) / (m * n * k) / per_mac
-    dma = b * (tm + tn) / (tm * tn) / per_mac
+    dma = (d.ba / tn + d.bb / tm) / per_mac
     out = 2 / k / per_mac
     opm = "tmem" if d.option == "A" else "smem"
-    acm = "smem" if d.option == "B" else "tmem"
+    acm = "tmem" if has_acc(d) else "smem"
     dem = {f"{opm}_rd": opr, f"{opm}_wr": dma}
-    dem[f"{acm}_rd"] = dem.get(f"{acm}_rd", 0) + spill
+    dem[f"{acm}_rd"] = dem.get(f"{acm}_rd", 0) + spill + (out if has_acc(d) else 0)   # + DMA drain
     dem[f"{acm}_wr"] = dem.get(f"{acm}_wr", 0) + spill + out
     if d.option in "BC":
         dem["atlas_port"] = opr
@@ -484,11 +521,11 @@ def enumerate_gemm(option: str, macs: int, dtype: str):
             k["banks"], k["subbanks"], WIDTHS, KCS, TILE_SIDES, TILE_SIDES, k["atlas_port"]):
         for lay in LAYOUTS if banks > 1 else ["flat"]:
             base = dict(banks=banks, subbanks=sub, width=w, kc=kc, atlas_port=wa, layout=lay, tm=tm, tn=tn)
-            if option == "B":
+            if option == "B" and not B_ACC:
                 yield Design("B", macs, dtype, **base)
             else:
                 for mult in (1, 2, 4, 8):
-                    yield Design("C", macs, dtype, n_acc=2 * tm * tn * 4 // 4096, partitions=2,
+                    yield Design(option, macs, dtype, n_acc=2 * tm * tn * 4 // 4096, partitions=2,
                                  tmem_cols=2 * mult, **base)
 
 
@@ -519,7 +556,7 @@ SMEM_EFF: dict = {}        # key -> {"atlas", "muon"}; filled by sweep.py (compu
 def smem_streams(d: Design, workload: str) -> dict:
     """Every smem requester of B and C at full Atlas rate (B/cycle) and the
     buffer sizes (bytes), for smemconf."""
-    b = d.b
+    b = d.ba
     if workload == "attn":
         qr, bl = attn_rows(d), d.block
         macs = 2 * qr * KV * D
@@ -545,10 +582,10 @@ def smem_streams(d: Design, workload: str) -> dict:
     spill = partial_bytes(d, k, m * n, held=blocks <= 2 and blocks * bl * bl * 4 <= ACC_ARRAY) / (m * n * k) * d.macs
     out = 2 / k * d.macs
     bm, bn = mm_block(d, tm, bl)
-    st = {"atlas": operand_bpm(d, tm, bl) * d.macs, "a_share": bm / bn,
-          "dma": b * (tm + tn) / (tm * tn) * d.macs + (out if d.option == "C" else 0),
-          "a_buf": math.ceil(tm * d.kc * b), "b_buf": math.ceil(tn * d.kc * b), "acc_buf": tm * tn * 4,
-          "acc_rd": spill if d.option == "B" else 0, "acc_wr": (spill + out) if d.option == "B" else 0,
+    st = {"atlas": operand_bpm(d, tm, bl) * d.macs, "a_share": (d.ba / bn) / (d.bb / bm),
+          "dma": (d.ba / tn + d.bb / tm) * d.macs,   # drain goes accumulator -> HBM, not through smem
+          "a_buf": math.ceil(tm * d.kc * d.ba), "b_buf": math.ceil(tn * d.kc * d.bb), "acc_buf": tm * tn * 4,
+          "acc_rd": 0 if has_acc(d) else spill, "acc_wr": 0 if has_acc(d) else spill + out,
           "muon": 0, "muon_rpat": None, "muon_wpat": None}
     if workload in BG_WORKLOADS:
         r, w = PATTERN_OF[workload]
@@ -593,7 +630,7 @@ def sim_point(d: Design, workload: str = "attn", ideal: bool = False) -> simconf
 def kernel_point(d: Design, workload: str, scale: float = 1.0) -> dict:
     """The kernel fields of a workload on a design."""
     opm = "tmem" if d.option == "A" else "smem"
-    acm = "smem" if d.option == "B" else "tmem"
+    acm = "tmem" if has_acc(d) else "smem"
     if workload == "attn":
         qr = attn_rows(d)
         bm, bn = mm_block(d, qr, min(d.block, qr))
@@ -616,7 +653,8 @@ def kernel_point(d: Design, workload: str, scale: float = 1.0) -> dict:
     m, n, k = GEMMS[workload]
     tm, tn, bl = gemm_shape(d, workload)
     bm, bn = mm_block(d, tm, bl)
-    kp = dict(mode="gemm", dtype=d.dtype, m=m, n=n, k=k, tm=tm, tn=tn, bm=bm, bn=bn,
+    a_t, b_t = operand_types(d.dtype)
+    kp = dict(mode="gemm", dtype=a_t, bdtype=b_t, m=m, n=n, k=k, tm=tm, tn=tn, bm=bm, bn=bn,
               kc=min(d.kc, k), ks=min(ks_of(d), d.kc, k), opmem=opm, accmem=acm)
     return kp
 

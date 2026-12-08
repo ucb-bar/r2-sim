@@ -72,8 +72,11 @@ pub struct Params {
     /// k-steps per Atlas pass (0: kc). Inner product: the array reduces
     /// `ks` k-steps per pass and writes its partial C out after each pass.
     pub ks: u32,
+    /// Element type of B (gemm). A is `dtype`; mixed A x B (e.g. fp8 x
+    /// mxfp4) runs at the slower operand's rate.
+    pub bdtype: u32,
 }
-const _: () = assert!(core::mem::size_of::<Params>() == 100);
+const _: () = assert!(core::mem::size_of::<Params>() == 104);
 
 /// Blocks of a tile at most (128 / 32)^2.
 const MAXB: usize = 16;
@@ -137,9 +140,9 @@ fn chunk(p: &Params, t: &mut Tile, a: u64, lda: u32, b: u64, ldb: u32, tm: u32, 
             let blk = (i * nbn + j) as usize;
             let at = t.c + blk as u64 * t.blk;
             let aa = a + nb(dt, (i * p.bm) as u64 * lda as u64) + nb(dt, (s * ks) as u64);
-            let bb = b + nb(dt, (j * p.bn) as u64) + nb(dt, (s * ks) as u64 * ldb as u64);
+            let bb = b + nb(p.bdtype, (j * p.bn) as u64) + nb(p.bdtype, (s * ks) as u64 * ldb as u64);
             let mut mm = desc::matmul(sm::PE_ATLAS, range(at, t.blk), aa, bb, p.bm, p.bn, ks, p.dtype)
-                .types(p.dtype, p.dtype, if last { out } else { desc::DT_F32 })
+                .types(p.dtype, p.bdtype, if last { out } else { desc::DT_F32 })
                 .chain(!first, !last);
             mm.args.lda = lda as u16;
             mm.args.ldb = ldb as u16;
@@ -185,7 +188,7 @@ fn gemm(p: &Params) {
     let cb = if p.opmem == p.accmem { cb + (512 << 10) } else { cb };
     let hbm = insn::prefix() | sm::HBM;
     let sa = nb(p.dtype, (p.tm * p.kc) as u64);
-    let sb = nb(p.dtype, (p.kc * p.tn) as u64);
+    let sb = nb(p.bdtype, (p.kc * p.tn) as u64);
     let stage_a = [ob, ob + sa];
     let stage_b = [ob + 2 * sa, ob + 2 * sa + sb];
     let mut va = [0u64; 2];
@@ -199,6 +202,12 @@ fn gemm(p: &Params) {
     let mut tiles = [Tile { c: cb, blk, v: [0; MAXB] }, Tile { c: cb + ct, blk, v: [0; MAXB] }];
     let out = smem_out();
     let mut vout = [0u64; 2];
+    // A tile in a separate accumulator (tmem) drains to HBM by DMA once its
+    // last pass is done; the tile two later waits for it before reusing
+    // the slot. Each block's bf16 C (bm * bn * 2 B) goes to its own range.
+    let drain = p.accmem == 1 && p.opmem != p.accmem;
+    let cout = hbm + (128 << 20);
+    let mut vd = [[0u64; MAXB]; 2];
     let chunks = p.k / p.kc;
     let mut g = 0usize;
     let mut tile_no = 0usize;
@@ -220,6 +229,13 @@ fn gemm(p: &Params) {
             if p.epi_ops > 0 && vout[tb] > 0 {
                 insn::wait(k(out[tb], vout[tb]));
                 insn::wait(k(out[tb] + (p.tm * p.tn) as u64, vout[tb]));
+            }
+            if drain {
+                for i in 0..blocks {
+                    if vd[tb][i] > 0 {
+                        insn::wait(k(cout + tb as u64 * ct + i as u64 * blk, vd[tb][i]));
+                    }
+                }
             }
             for c in 0..chunks {
                 let s = g % 2;
@@ -252,11 +268,30 @@ fn gemm(p: &Params) {
                 }
                 vout[tb] += 1;
             }
+            if drain {
+                let t = &tiles[tb];
+                let cb_ = (p.bm * p.bn * 2) as u64;
+                for i in 0..blocks {
+                    let to = cout + tb as u64 * ct + i as u64 * blk;
+                    let src = t.c + i as u64 * t.blk;
+                    let d = desc::dma(sm::PE_DMA, range(to, cb_), src, to, cb_)
+                        .with_deps([k(src, t.v[i])]);
+                    unsafe { insn::invoke(d.addr()) };
+                    vd[tb][i] += 1;
+                }
+            }
             tile_no += 1;
         }
     }
     for tb in 0..2 {
         wait_tile(&tiles[tb], blocks);
+        if drain {
+            for i in 0..blocks {
+                if vd[tb][i] > 0 {
+                    insn::wait(k(cout + tb as u64 * ct + i as u64 * blk, vd[tb][i]));
+                }
+            }
+        }
         if vout[tb] > 0 {
             insn::wait(k(out[tb], vout[tb]));
             insn::wait(k(out[tb] + (p.tm * p.tn) as u64, vout[tb]));
