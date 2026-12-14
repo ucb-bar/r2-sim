@@ -1,4 +1,4 @@
-//! Descriptors of ABI version 3, as an RV program builds them in its data
+//! Descriptors of ABI version 4 (`sim_core::abi::VERSION`), as an RV program builds them in its data
 //! scratch: a 24-byte header (opcode u16, pe u16, flags u16, ndeps u16,
 //! dst base u64 in granules, bound u32 in granules, mask u32), `ndeps`
 //! keys of 8 bytes, then the arguments of the opcode. All fields are
@@ -39,6 +39,134 @@ const HEADER: u64 = 24;
 /// Bytes of the arguments of each opcode, by opcode.
 pub const ARGS_BYTES: [u64; 6] = [0, 16, 32, 40, 16, 24];
 
+/// What a field of an argument area holds (raw trace 1.13, the manifest's
+/// `desc_fields`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    /// An unsigned integer.
+    U,
+    /// A signed integer.
+    I,
+    /// A global byte address.
+    Addr,
+    /// An offset in an IMEM.
+    Imem,
+    /// The index of a direct child.
+    Child,
+    /// An id of the Muon kernel registry.
+    Kernel,
+    /// The matmul types word: input, B and output dtype in bits 0-3, 4-7
+    /// and 8-11.
+    Dtype,
+    /// Named bits ([`DescField::bits`]).
+    Flags,
+}
+
+impl FieldKind {
+    /// The name in the manifest.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::U => "u",
+            Self::I => "i",
+            Self::Addr => "addr",
+            Self::Imem => "imem",
+            Self::Child => "child",
+            Self::Kernel => "kernel",
+            Self::Dtype => "dtype",
+            Self::Flags => "flags",
+        }
+    }
+}
+
+/// A field of the argument area of an opcode: its name, byte offset in
+/// the area, size and kind, and for a `Flags` field its bits (name, bit
+/// index).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescField {
+    pub name: &'static str,
+    pub offset: u32,
+    pub bytes: u32,
+    pub kind: FieldKind,
+    pub bits: &'static [(&'static str, u32)],
+}
+
+const fn field(name: &'static str, offset: u32, bytes: u32, kind: FieldKind) -> DescField {
+    DescField {
+        name,
+        offset,
+        bytes,
+        kind,
+        bits: &[],
+    }
+}
+
+/// The fields of each opcode's argument area, by opcode, in area order:
+/// the layout that [`decode`] reads (a test checks them against each
+/// other). No field is a key: the keys are in the header.
+pub const DESC_FIELDS: [(&str, &[DescField]); 6] = [
+    ("join", &[]),
+    (
+        "spawn",
+        &[
+            field("child", 0, 2, FieldKind::Child),
+            field("epoch", 2, 2, FieldKind::U),
+            field("entry", 4, 4, FieldKind::Imem),
+            field("args", 8, 8, FieldKind::Addr),
+        ],
+    ),
+    (
+        "dma",
+        &[
+            field("src", 0, 8, FieldKind::Addr),
+            field("dst", 8, 8, FieldKind::Addr),
+            field("row_bytes", 16, 4, FieldKind::U),
+            field("rows", 20, 4, FieldKind::U),
+            field("src_stride", 24, 4, FieldKind::U),
+            field("dst_stride", 28, 4, FieldKind::U),
+        ],
+    ),
+    (
+        "matmul",
+        &[
+            field("a", 0, 8, FieldKind::Addr),
+            field("b", 8, 8, FieldKind::Addr),
+            field("a2", 16, 4, FieldKind::I),
+            field("b2", 20, 4, FieldKind::I),
+            field("lda", 24, 2, FieldKind::U),
+            field("ldb", 26, 2, FieldKind::U),
+            field("ldc", 28, 2, FieldKind::U),
+            field("m", 30, 2, FieldKind::U),
+            field("n", 32, 2, FieldKind::U),
+            field("k", 34, 2, FieldKind::U),
+            field("types", 36, 2, FieldKind::Dtype),
+            DescField {
+                name: "flags",
+                offset: 38,
+                bytes: 2,
+                kind: FieldKind::Flags,
+                bits: &[("ACCUMULATE", 0), ("KEEP", 1), ("TRANSPOSE_B", 2)],
+            },
+        ],
+    ),
+    (
+        "vector",
+        &[
+            field("kernel", 0, 2, FieldKind::Kernel),
+            field("args_bytes", 2, 2, FieldKind::U),
+            field("args", 8, 8, FieldKind::Addr),
+        ],
+    ),
+    (
+        "imem_copy",
+        &[
+            field("src", 0, 8, FieldKind::Imem),
+            field("child", 8, 2, FieldKind::Child),
+            field("offset", 12, 4, FieldKind::Imem),
+            field("bytes", 16, 8, FieldKind::U),
+        ],
+    ),
+];
+
 /// A decoded descriptor.
 // A transient value of the interpreter: the size difference costs nothing.
 #[allow(clippy::large_enum_variant)]
@@ -48,7 +176,8 @@ pub enum Decoded {
     Task(Descriptor),
     /// SPAWN: start `entry` on direct child `child` (its index among the
     /// direct children) in epoch `epoch` with the arguments at `args`;
-    /// `done` completes when the child's program returns.
+    /// `done` completes when the child's program returns. `bytes`: the
+    /// descriptor as read (header, keys, arguments).
     Spawn {
         done: Range,
         deps: Vec<nu_model::Dep>,
@@ -56,10 +185,12 @@ pub enum Decoded {
         epoch: u16,
         entry: u32,
         args: u64,
+        bytes: Vec<u8>,
     },
     /// IMEM_COPY: `bytes` from offset `src` of the invoker's IMEM to
     /// offset `offset` of the IMEM of direct child `child`; `record`
-    /// completes with the copy.
+    /// completes with the copy. `desc`: the descriptor as read (header,
+    /// keys, arguments).
     ImemCopy {
         record: Range,
         deps: Vec<nu_model::Dep>,
@@ -67,6 +198,7 @@ pub enum Decoded {
         src: u64,
         offset: u32,
         bytes: u64,
+        desc: Vec<u8>,
     },
 }
 
@@ -278,6 +410,7 @@ pub fn decode(
             epoch: u16_at(a, 2),
             entry: u32_at(a, 4),
             args: u64_at(a, 8),
+            bytes: h[..len as usize].to_vec(),
         },
         OP_IMEM_COPY => {
             if pe != PE_IMEM {
@@ -292,6 +425,7 @@ pub fn decode(
                 src: u64_at(a, 0),
                 offset: u32_at(a, 12),
                 bytes: u64_at(a, 16),
+                desc: h[..len as usize].to_vec(),
             }
         }
         _ => unreachable!("ARGS_BYTES has an entry per opcode"),

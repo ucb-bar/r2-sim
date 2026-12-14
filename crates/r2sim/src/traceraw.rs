@@ -8,7 +8,26 @@
 //! 1.9 (`dst_mask` in place of the task record's `pad`: the mask of the
 //! destination range in granules; all ones for a plain range), up to 1.11
 //! (`call_path` in place of the task record's `pad`: an index into the
-//! manifest's `call_paths`, the call paths of the RV tasks).
+//! manifest's `call_paths`, the call paths of the RV tasks), 1.12 (each
+//! image of the manifest has `base`, its IMEM offset; 0 here) and 1.13:
+//!
+//! * `descs.bin` (56 B): the argument area of each task of an RV program,
+//!   its first 48 bytes, by gid; the manifest's `descriptor_abi` and
+//!   `desc_fields` (nu-rv's [`nu_rv::DESC_FIELDS`]) name its fields;
+//! * `blocks.bin` (108 B), by gid: kind 0, the argument block of a Muon
+//!   task of an RV program (the manifest's `kernels` names its fields);
+//!   kind 1, the argument struct of the program that an RV spawn starts,
+//!   read from the data scratch that holds the spawn's `args` address
+//!   when the program starts (no record when no data scratch holds it);
+//! * `waits.bin` (48 B), by (Neutrino, start): each `nu.wait` of an RV
+//!   program, the fence included. A key wait's producer resolves as a
+//!   dependency's producer at the wait's start; the fence's is the last
+//!   of the Neutrino's untracked tasks open at its start to complete.
+//!
+//! The writer holds the descs and kind 0 blocks of a windowed dump until
+//! the end (the window keeps a task by its whole lifetime), a kind 1 block
+//! while an earlier spawn's program has not started (gid order), and all
+//! waits (sorted at the end).
 //! A dependency's unversioned producer holds the granule of its address
 //! under the producer's mask.
 //! The dump is `manifest.json` (written before the run), `strings.txt`,
@@ -149,11 +168,43 @@ const ENTRIES: &[(&str, &str)] = &[
     ("pad", "u16"),
 ];
 
+/// The bytes of a `descs.bin` record's argument area (1.13).
+const DESC_AREA: usize = 48;
+/// The bytes of a `blocks.bin` record's data (1.13).
+const BLOCK_DATA: usize = 96;
+const DESCS: &[(&str, &str)] = &[
+    ("gid", "u32"),
+    ("opcode", "u16"),
+    ("args_bytes", "u16"),
+    ("area", "u8[48]"),
+];
+const BLOCKS: &[(&str, &str)] = &[
+    ("gid", "u32"),
+    ("kind", "u8"),
+    ("pad", "u8"),
+    ("bytes", "u16"),
+    ("kernel", "u16"),
+    ("pad2", "u16"),
+    ("data", "u8[96]"),
+];
+const WAITS: &[(&str, &str)] = &[
+    ("start", "u64"),
+    ("end", "u64"),
+    ("base", "u64"),
+    ("version", "u32"),
+    ("producer", "u32"),
+    ("pc", "u32"),
+    ("call_path", "u32"),
+    ("nu", "u16"),
+    ("pad", "u16"),
+    ("pad2", "u32"),
+];
+
 /// A record layout: (field, type) in file order.
 type Layout = &'static [(&'static str, &'static str)];
 
 /// The record types: file stem, layout and record size.
-pub const RECORDS: [(&str, Layout, usize); 7] = [
+pub const RECORDS: [(&str, Layout, usize); 10] = [
     ("tasks", TASKS, 120),
     ("chunks", CHUNKS, 32),
     ("deps", DEPS, 24),
@@ -161,6 +212,9 @@ pub const RECORDS: [(&str, Layout, usize); 7] = [
     ("programs", PROGRAMS, 32),
     ("marks", MARKS, 16),
     ("entries", ENTRIES, 48),
+    ("descs", DESCS, 56),
+    ("blocks", BLOCKS, 108),
+    ("waits", WAITS, 48),
 ];
 const T_TASKS: usize = 0;
 const T_CHUNKS: usize = 1;
@@ -169,6 +223,9 @@ const T_CHARGES: usize = 3;
 const T_PROGRAMS: usize = 4;
 const T_MARKS: usize = 5;
 const T_ENTRIES: usize = 6;
+const T_DESCS: usize = 7;
+const T_BLOCKS: usize = 8;
+const T_WAITS: usize = 9;
 
 /// One record being encoded: little-endian fields in layout order.
 struct Rec<const N: usize> {
@@ -339,8 +396,9 @@ impl Sink {
 
 /// The record types of [`Filter::records`]: the files, and `messages`
 /// (the protocol message records of `charges.bin`).
-pub const RECORD_TYPES: [&str; 8] = [
-    "tasks", "chunks", "deps", "charges", "messages", "programs", "marks", "entries",
+pub const RECORD_TYPES: [&str; 11] = [
+    "tasks", "chunks", "deps", "charges", "messages", "programs", "marks", "entries", "descs",
+    "blocks", "waits",
 ];
 
 /// Which records the dump keeps (r2sim spec Section 11.5, trace-raw.md
@@ -461,7 +519,7 @@ pub struct RunInfo {
 #[derive(Debug, Default)]
 pub struct Outcome {
     /// Records written per record type (order of [`RECORDS`]).
-    pub counts: [u64; 7],
+    pub counts: [u64; 10],
     /// The first write error.
     pub error: Option<String>,
 }
@@ -552,11 +610,11 @@ type EntryKey = (u32, u8, u64);
 
 /// The raw trace writer.
 pub struct RawTracer {
-    files: [Option<Sink>; 7],
+    files: [Option<Sink>; 10],
     strings: BufWriter<File>,
     string_ids: HashMap<String, u32>,
     out: Rc<RefCell<Outcome>>,
-    counts: [u64; 7],
+    counts: [u64; 10],
     error: Option<std::io::Error>,
     /// Real resources; unlimited links have ids from here on.
     unlimited: HashMap<Link, u16>,
@@ -628,6 +686,63 @@ pub struct RawTracer {
     charges: bool,
     messages: bool,
     deps_on: bool,
+    /// Raw 1.13: the record types kept.
+    descs_on: bool,
+    blocks_on: bool,
+    waits_on: bool,
+    /// `descs` records held until the end, by gid (with a window, which
+    /// decides a task's record only at its retire).
+    held_descs: BTreeMap<u64, [u8; 56]>,
+    /// `blocks` records held by gid: until the programs of the earlier RV
+    /// spawns have started (their records come then), or with a window
+    /// until the end.
+    held_blocks: BTreeMap<u64, [u8; 108]>,
+    /// RV spawns whose program has not started: gid -> (entry, args).
+    spawns: BTreeMap<u64, (u64, u64)>,
+    /// The gids of the kept tasks of a partial dump (a window or a
+    /// subtree): which held records to write, and which wait producers
+    /// are in the dump.
+    kept: Option<std::collections::HashSet<u64>>,
+    /// The wait of each Neutrino's program, while open, and the waits
+    /// that ended.
+    open_waits: IdMap<u32, OpenWait>,
+    fences: usize,
+    waits: Vec<WaitRec>,
+}
+
+/// An open program wait (1.13).
+#[derive(Debug, Clone)]
+struct OpenWait {
+    start: Cycle,
+    /// The key; `None` for the fence.
+    key: Option<Dep>,
+    producer: Option<u64>,
+    pc: u32,
+    call_path: Option<u32>,
+    /// The fence's tasks; `None` for a key.
+    fence: Option<Fence>,
+}
+
+/// The tasks of an open fence (1.13).
+#[derive(Debug, Clone)]
+struct Fence {
+    /// The untracked tasks of the Neutrino open at the fence's start.
+    open: std::collections::HashSet<u64>,
+    /// The last of them to complete so far: (cycle, gid).
+    last: Option<(Cycle, u64)>,
+}
+
+/// A program wait for `waits.bin` (1.13).
+#[derive(Debug, Clone, Copy)]
+struct WaitRec {
+    nu: u16,
+    start: Cycle,
+    end: Option<Cycle>,
+    base: u64,
+    version: Option<u32>,
+    producer: Option<u64>,
+    pc: u32,
+    call_path: Option<u32>,
 }
 
 /// A running program: (name string id, spawn gid, start, index of its
@@ -733,7 +848,7 @@ impl RawTracer {
             .collect();
         let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
         std::fs::write(o.dir.join("manifest.json"), text).map_err(ctx)?;
-        let mut files: [Option<Sink>; 7] = Default::default();
+        let mut files: [Option<Sink>; 10] = Default::default();
         let (charges, messages) = (f.keeps("charges"), f.keeps("messages"));
         for (i, (stem, _, _)) in RECORDS.iter().enumerate() {
             let on = f.keeps(stem) || (i == T_CHARGES && messages);
@@ -752,7 +867,7 @@ impl RawTracer {
             strings,
             string_ids: HashMap::new(),
             out: out.clone(),
-            counts: [0; 7],
+            counts: [0; 10],
             error: None,
             unlimited,
             topo: topo.links_only(),
@@ -798,6 +913,16 @@ impl RawTracer {
             charges,
             messages,
             deps_on: f.keeps("deps"),
+            descs_on: f.keeps("descs"),
+            blocks_on: f.keeps("blocks"),
+            waits_on: f.keeps("waits"),
+            held_descs: BTreeMap::new(),
+            held_blocks: BTreeMap::new(),
+            spawns: BTreeMap::new(),
+            kept: (f.window.is_some() || f.nodes.is_some()).then(Default::default),
+            open_waits: IdMap::default(),
+            fences: 0,
+            waits: Vec::new(),
         };
         Ok((t, out))
     }
@@ -846,6 +971,9 @@ impl RawTracer {
     fn write_task(&mut self, gid: u64, t: &OpenTask, retire: Option<Cycle>) {
         if !self.task_kept(t, retire) {
             return;
+        }
+        if let Some(k) = self.kept.as_mut() {
+            k.insert(gid);
         }
         let mut r = Rec::<120>::new();
         r.u32(gid as u32)
@@ -990,6 +1118,132 @@ impl RawTracer {
         self.emit(T_PROGRAMS, r.done());
     }
 
+    /// The `descs` record (1.13) of RV task `gid`: the argument area of its
+    /// descriptor (after the header and the keys), its first
+    /// [`DESC_AREA`] bytes, and its full size.
+    fn write_desc(&mut self, gid: u64, d: &sim_core::Descriptor) {
+        let area: &[u8] = match d.bytes.get(6..8) {
+            Some(n) => {
+                let keys = u16::from_le_bytes([n[0], n[1]]) as usize;
+                d.bytes.get(24 + 8 * keys..).unwrap_or(&[])
+            }
+            None => &[],
+        };
+        let mut a = [0u8; DESC_AREA];
+        let n = area.len().min(DESC_AREA);
+        a[..n].copy_from_slice(&area[..n]);
+        let mut r = Rec::<56>::new();
+        r.u32(gid as u32)
+            .u16(d.opcode.0)
+            .u16(area.len().min(NULL16 as usize - 1) as u16)
+            .put(a);
+        if self.windowed {
+            self.held_descs.insert(gid, *r.done());
+        } else {
+            self.emit(T_DESCS, r.done());
+        }
+    }
+
+    /// A `blocks` record (1.13) of `gid`: `kind` 0 (a Muon task's block,
+    /// `kernel`) or 1 (a started program's argument struct), the first
+    /// [`BLOCK_DATA`] bytes of `data` and its full size. Held until it
+    /// can be written in gid order.
+    fn hold_block(&mut self, gid: u64, kind: u8, kernel: Option<u16>, data: &[u8]) {
+        let mut b = [0u8; BLOCK_DATA];
+        let n = data.len().min(BLOCK_DATA);
+        b[..n].copy_from_slice(&data[..n]);
+        let mut r = Rec::<108>::new();
+        r.u32(gid as u32)
+            .u8(kind)
+            .u8(0)
+            .u16(data.len().min(NULL16 as usize - 1) as u16)
+            .u16(o16(kernel))
+            .u16(0)
+            .put(b);
+        self.held_blocks.insert(gid, *r.done());
+        self.flush_blocks();
+    }
+
+    /// Writes the held `blocks` records below the first RV spawn whose
+    /// program has not started (all of them without one); none with a
+    /// window, which decides at the end.
+    fn flush_blocks(&mut self) {
+        if self.windowed {
+            return;
+        }
+        let limit = self.spawns.keys().next().copied().unwrap_or(u64::MAX);
+        while let Some((&gid, _)) = self.held_blocks.first_key_value() {
+            if gid >= limit {
+                break;
+            }
+            let r = self.held_blocks.remove(&gid).expect("a held record");
+            self.emit(T_BLOCKS, &r);
+        }
+    }
+
+    /// The argument struct of the program that RV spawn `entry`, `args`
+    /// starts on `nu`: `args_bytes` (from the record of the started
+    /// program: a record in the IMEM of `nu`, of the node's type, with that
+    /// entry) at `args`, read from the data scratch that holds them. The
+    /// whole IMEM is searched, since an image can be placed at an offset
+    /// other than 0. `None` without such a record, when such records give
+    /// different sizes (a stale record of an earlier image), or without
+    /// that scratch.
+    fn start_args(&self, nu: NeutrinoId, entry: u64, args: u64) -> Option<Vec<u8>> {
+        let path = self.topo.path_name(nu);
+        let n = {
+            let mut mem = self.cores[nu.0 as usize].mem.borrow_mut();
+            let node = sim_core::abi::node_type(&path);
+            let sizes: Vec<u32> = nu_rv::find_record(mem.imem(), node)
+                .into_iter()
+                .filter(|r| r.entry == entry)
+                .map(|r| r.args_bytes)
+                .collect();
+            match sizes.split_first() {
+                Some((&n, rest)) if rest.iter().all(|&m| m == n) => n as u64,
+                _ => return None,
+            }
+        };
+        let end = args.checked_add(n)?;
+        let core = self
+            .cores
+            .iter()
+            .find(|c| c.scratch.is_some_and(|s| s.base <= args && end <= s.bound))?;
+        let at = (args - core.scratch.expect("a data scratch").base) as usize;
+        let mut mem = core.mem.borrow_mut();
+        Some(mem.scratch()[at..at + n as usize].to_vec())
+    }
+
+    /// A program wait ended at `end` (`None`: open at the end of the run).
+    /// Its producer: for a key, the task it resolved to at the wait's start
+    /// (else at its end), as a dependency's producer; for the fence, the
+    /// last of its untracked tasks to complete.
+    fn close_wait(&mut self, nu: u32, w: OpenWait, end: Option<Cycle>) {
+        if w.fence.is_some() {
+            self.fences -= 1;
+        }
+        let (base, version) = match w.key {
+            None => (0, None),
+            Some(Dep::Versioned { addr, version }) => (addr, Some(version as u32)),
+            Some(Dep::Unversioned(a)) => (a, None),
+        };
+        let producer = match (&w.fence, w.key) {
+            (Some(f), _) => f.last.map(|l| l.1),
+            (None, Some(k)) => w.producer.or_else(|| self.producer(k)),
+            (None, None) => None,
+        };
+        self.waits.push(WaitRec {
+            nu: nu as u16,
+            start: w.start,
+            end,
+            base,
+            version,
+            producer,
+            pc: w.pc,
+            call_path: w.call_path,
+        });
+    }
+
     /// The index of `path` in the manifest's `call_paths` (1.11), added at
     /// its first use; `None` for an empty path (frame 1, or not an RV
     /// program).
@@ -1019,8 +1273,9 @@ impl RawTracer {
             return Some(i as u32);
         }
         let names: Vec<String> = nu_rv::records(&bytes).into_iter().map(|r| r.name).collect();
+        // The image at offset 0 of the IMEM: `base` 0 (1.12).
         let row = json!({
-            "file": img.file, "imem": img.node, "bytes": img.bytes, "sha256": sha,
+            "file": img.file, "imem": img.node, "base": 0, "bytes": img.bytes, "sha256": sha,
             "programs": names,
         });
         self.images.push((sha, row));
@@ -1292,6 +1547,26 @@ impl Tracer for RawTracer {
                 ..open
             },
         );
+        // An RV task's descriptor arguments, a Muon task's block and an RV
+        // spawn's start (1.13).
+        if d.pc.is_some() && self.keep_nu[e.nu.0 as usize] && e.time < self.hi {
+            if self.descs_on {
+                self.write_desc(e.gid, d);
+            }
+            if self.blocks_on {
+                if let Args::Vector { kernel, block } = &d.args {
+                    self.hold_block(e.gid, 0, Some(*kernel as u16), block);
+                }
+                if d.opcode == OpcodeId::SPAWN && d.bytes.len() >= 24 {
+                    let keys = u16::from_le_bytes([d.bytes[6], d.bytes[7]]) as usize;
+                    if let Some(a) = d.bytes.get(24 + 8 * keys..24 + 8 * keys + 16) {
+                        let entry = u32::from_le_bytes(a[4..8].try_into().expect("4 bytes"));
+                        let args = u64::from_le_bytes(a[8..16].try_into().expect("8 bytes"));
+                        self.spawns.insert(e.gid, (entry as u64, args));
+                    }
+                }
+            }
+        }
         // The invoke's held charges (its cost and messages) get its gid.
         if let Some(k) = key {
             self.named.insert(k, e.gid as u32);
@@ -1392,6 +1667,16 @@ impl Tracer for RawTracer {
         if let Some(t) = self.tasks.get_mut(&gid) {
             t.complete = Some(time);
         }
+        // A fence's producer: the last of its untracked tasks to complete.
+        if self.fences > 0 {
+            for w in self.open_waits.values_mut() {
+                if let Some(f) = w.fence.as_mut() {
+                    if f.open.contains(&gid) && f.last.is_none_or(|l| (time, gid) >= l) {
+                        f.last = Some((time, gid));
+                    }
+                }
+            }
+        }
         let mut i = self.waiting.remove(&gid).unwrap_or(NONE);
         while i != NONE {
             let next = self.deps[i as usize].next;
@@ -1403,6 +1688,9 @@ impl Tracer for RawTracer {
     }
 
     fn task_retire(&mut self, gid: u64, time: Cycle) {
+        if self.spawns.remove(&gid).is_some() {
+            self.flush_blocks();
+        }
         if let Some(t) = self.tasks.remove(&gid) {
             if let Some(k) = t.call_key {
                 self.named.remove(&k);
@@ -1613,6 +1901,54 @@ impl Tracer for RawTracer {
         let id = self.string(name);
         let image = self.image_of(nu);
         self.programs.insert(nu.0, (id, spawn, t, image));
+        // The argument struct of an RV spawn's program (1.13, kind 1).
+        if let Some((entry, args)) = spawn.and_then(|g| self.spawns.remove(&g)) {
+            let gid = spawn.expect("a spawn");
+            match self.start_args(nu, entry, args) {
+                Some(data) => self.hold_block(gid, 1, None, &data),
+                None => self.flush_blocks(),
+            }
+        }
+    }
+
+    fn program_wait(
+        &mut self,
+        nu: NeutrinoId,
+        key: Option<Dep>,
+        pc: Option<u64>,
+        call_path: &[u32],
+        time: Cycle,
+    ) {
+        let Some(pc) = pc.filter(|_| self.waits_on) else {
+            return;
+        };
+        let fence = key.is_none().then(|| {
+            let open = self
+                .tasks
+                .iter()
+                .filter(|(_, t)| {
+                    t.nu as u32 == nu.0 && t.flags & UNTRACKED != 0 && t.complete.is_none()
+                })
+                .map(|(&g, _)| g)
+                .collect();
+            Fence { open, last: None }
+        });
+        self.fences += fence.is_some() as usize;
+        let w = OpenWait {
+            start: time,
+            key,
+            producer: key.and_then(|k| self.producer(k)),
+            pc: pc as u32,
+            call_path: self.call_path(call_path),
+            fence,
+        };
+        self.open_waits.insert(nu.0, w);
+    }
+
+    fn program_wait_end(&mut self, nu: NeutrinoId, time: Cycle) {
+        if let Some(w) = self.open_waits.remove(&nu.0) {
+            self.close_wait(nu.0, w, Some(time));
+        }
     }
 
     fn program_return(&mut self, nu: NeutrinoId, time: Cycle) {
@@ -1703,6 +2039,47 @@ impl Tracer for RawTracer {
                 "raw trace: at most {} charge records held for their owner",
                 self.held_peak
             );
+        }
+        // 1.13: waits still open, the held descs and blocks (with a window:
+        // those of the kept tasks), and the waits by (Neutrino, start).
+        let open: Vec<(u32, OpenWait)> = self.open_waits.drain().collect();
+        for (nu, w) in open {
+            self.close_wait(nu, w, None);
+        }
+        self.spawns.clear();
+        let kept = self.kept.take();
+        let keeps = |g: u64| kept.as_ref().is_none_or(|k| k.contains(&g));
+        let held: Vec<_> = std::mem::take(&mut self.held_descs).into_iter().collect();
+        for (gid, r) in held {
+            if keeps(gid) {
+                self.emit(T_DESCS, &r);
+            }
+        }
+        let held: Vec<_> = std::mem::take(&mut self.held_blocks).into_iter().collect();
+        for (gid, r) in held {
+            if keeps(gid) {
+                self.emit(T_BLOCKS, &r);
+            }
+        }
+        let mut waits = std::mem::take(&mut self.waits);
+        waits.sort_by_key(|w| (w.nu, w.start));
+        for w in waits {
+            if !self.keep_nu[w.nu as usize] || !self.in_window(w.start, w.end.unwrap_or(Cycle::MAX))
+            {
+                continue;
+            }
+            let mut r = Rec::<48>::new();
+            r.u64(w.start)
+                .u64(o64(w.end))
+                .u64(w.base)
+                .u32(o32(w.version))
+                .u32(o32(w.producer.filter(|&g| keeps(g)).map(|g| g as u32)))
+                .u32(w.pc)
+                .u32(o32(w.call_path))
+                .u16(w.nu)
+                .u16(0)
+                .u32(0);
+            self.emit(T_WAITS, r.done());
         }
         let mut err = self.error.take();
         if let Err(e) = self.strings.flush() {
@@ -2188,7 +2565,10 @@ fn manifest(b: &Built, run: &RunInfo, unlimited: &HashMap<Link, u16>, f: &Filter
         .collect();
     json!({
         "format": "r2raw",
-        "version": [1, 11],
+        "version": [1, 13],
+        "descriptor_abi": sim_core::abi::VERSION,
+        "desc_fields": desc_fields(sim),
+        "kernels": kernels_json(),
         "run": {
             "config": run.config, "program": run.program,
             "params": {"file": null, "overrides": run.params},
@@ -2204,6 +2584,73 @@ fn manifest(b: &Built, run: &RunInfo, unlimited: &HashMap<Link, u16>, f: &Filter
         "message_kinds": MESSAGE_KINDS,
         "label": kernel_label_schema(),
     })
+}
+
+/// The fields of each opcode's descriptor argument area (1.13), by the
+/// manifest's opcode name: nu-rv's [`nu_rv::DESC_FIELDS`] (the layout that
+/// its decode reads), in area order.
+fn desc_fields(sim: &Sim) -> Value {
+    let names: Vec<&str> = sim.profiles().names().collect();
+    let ids = [
+        OpcodeId::JOIN,
+        OpcodeId::SPAWN,
+        OpcodeId::DMA,
+        OpcodeId::MATMUL,
+        OpcodeId::VECTOR,
+        OpcodeId::IMEM_COPY,
+    ];
+    let mut out = serde_json::Map::new();
+    for (id, (_, fields)) in ids.iter().zip(nu_rv::DESC_FIELDS.iter()) {
+        let rows: Vec<Value> = fields
+            .iter()
+            .map(|f| {
+                let mut row = json!({
+                    "name": f.name, "offset": f.offset, "bytes": f.bytes, "kind": f.kind.name(),
+                });
+                if !f.bits.is_empty() {
+                    let bits: serde_json::Map<String, Value> = f
+                        .bits
+                        .iter()
+                        .map(|(n, b)| (n.to_string(), json!(b)))
+                        .collect();
+                    row["bits"] = Value::Object(bits);
+                }
+                row
+            })
+            .collect();
+        out.insert(names[id.0 as usize].to_string(), Value::Array(rows));
+    }
+    Value::Object(out)
+}
+
+/// The Muon kernel registry (1.13), in the source map's shape: per kernel
+/// its id, name, summary, argument block bytes, fields (name, type,
+/// offset, meaning) and flags (name: bit index; the registry holds each
+/// flag as its one-bit mask).
+fn kernels_json() -> Value {
+    sim_core::kernels::registry()
+        .iter()
+        .map(|k| {
+            let flags: serde_json::Map<String, Value> = k
+                .flags
+                .iter()
+                .filter(|(_, mask)| mask.is_power_of_two())
+                .map(|(name, mask)| (name.clone(), mask.trailing_zeros().into()))
+                .collect();
+            let fields: Vec<Value> = k
+                .fields
+                .iter()
+                .map(|f| {
+                    json!({"name": f.name, "type": f.ty.name(), "offset": f.offset, "meaning": f.meaning})
+                })
+                .collect();
+            json!({
+                "id": k.id, "name": k.name, "summary": k.summary, "bytes": k.bytes,
+                "fields": fields, "flags": flags,
+            })
+        })
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// The label schema of a run, from the kernel registry: the kernel of a
@@ -2307,6 +2754,8 @@ mod tests {
             "u16" => 2,
             "u32" => 4,
             "u64" => 8,
+            "u8[48]" => 48,
+            "u8[96]" => 96,
             _ => panic!("{t}"),
         };
         for (stem, layout, n) in RECORDS {

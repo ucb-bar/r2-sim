@@ -106,6 +106,9 @@ pub(crate) enum Request {
         pc: Option<u64>,
         /// The call path of the RV instruction at `pc`.
         call_path: Vec<u32>,
+        /// The descriptor bytes of an RV spawn (header, keys, arguments);
+        /// empty for a Rust program.
+        bytes: Vec<u8>,
     },
     /// The program stops the run with an error (an RV program's fault).
     Fail(String),
@@ -179,6 +182,9 @@ pub(crate) struct Mailbox {
     /// The program's cost scope (an RV program's CSR 0x8C3): while set,
     /// its calls cost nothing on the scalar core.
     pub cost_free: bool,
+    /// The PC and call path of the RV `nu.wait` of a `Wait` request (the
+    /// tracer's program waits).
+    pub wait_site: Option<(u64, Vec<u32>)>,
 }
 
 /// The memories of a Neutrino's scalar core, held in the control plane
@@ -384,13 +390,24 @@ impl NuCtx {
         epoch: u16,
         program: impl NeutrinoProgram + 'static,
     ) -> TaskHandle {
-        self.spawn_with(child, name, done, deps, pc, Vec::new(), epoch, program)
-            .await
+        self.spawn_with(
+            child,
+            name,
+            done,
+            deps,
+            pc,
+            Vec::new(),
+            Vec::new(),
+            epoch,
+            program,
+        )
+        .await
     }
 
     /// The spawn descriptor of an RV program: [`NuCtx::spawn_in_epoch`]
-    /// with the PC of the instruction that made it and the call path of
-    /// that instruction ([`Descriptor::call_path`]).
+    /// with the PC of the instruction that made it, the call path of that
+    /// instruction ([`Descriptor::call_path`]) and its descriptor bytes
+    /// ([`Descriptor::bytes`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_rv(
         &self,
@@ -400,11 +417,22 @@ impl NuCtx {
         deps: Vec<Dep>,
         pc: u64,
         call_path: Vec<u32>,
+        bytes: Vec<u8>,
         epoch: u16,
         program: impl NeutrinoProgram + 'static,
     ) -> TaskHandle {
-        self.spawn_with(child, name, done, deps, Some(pc), call_path, epoch, program)
-            .await
+        self.spawn_with(
+            child,
+            name,
+            done,
+            deps,
+            Some(pc),
+            call_path,
+            bytes,
+            epoch,
+            program,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -416,6 +444,7 @@ impl NuCtx {
         deps: Vec<Dep>,
         pc: Option<u64>,
         call_path: Vec<u32>,
+        bytes: Vec<u8>,
         epoch: u16,
         program: impl NeutrinoProgram + 'static,
     ) -> TaskHandle {
@@ -432,6 +461,7 @@ impl NuCtx {
                 deps,
                 pc,
                 call_path,
+                bytes,
             })
             .await
         {
@@ -499,6 +529,20 @@ impl NuCtx {
     /// [`NuCtx::wait_unversioned`] by the key's kind).
     pub async fn wait_key(&self, key: Dep) {
         self.call(Request::Wait(key)).await;
+    }
+
+    /// [`NuCtx::wait_key`] of an RV program's `nu.wait` at `pc` with
+    /// `call_path` (the tracer's program waits).
+    pub async fn wait_key_at(&self, key: Dep, pc: u64, call_path: Vec<u32>) {
+        self.mb.borrow_mut().wait_site = Some((pc, call_path));
+        self.call(Request::Wait(key)).await;
+    }
+
+    /// [`NuCtx::fence`] of an RV program's `nu.wait 0` at `pc` with
+    /// `call_path` (the tracer's program waits).
+    pub async fn fence_at(&self, pc: u64, call_path: Vec<u32>) {
+        self.mb.borrow_mut().wait_site = Some((pc, call_path));
+        self.call(Request::Wait(FENCE)).await;
     }
 
     /// Sets the version counter of the versioned range at base address

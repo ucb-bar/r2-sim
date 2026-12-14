@@ -290,7 +290,8 @@ fn spawn_and_imem_copy() {
             child: 1,
             epoch: 3,
             entry: 0x2a,
-            args: 0x1_F100_0100
+            args: 0x1_F100_0100,
+            bytes: d.bytes(),
         }
     );
     let mut args = words(&[0x200]);
@@ -316,7 +317,8 @@ fn spawn_and_imem_copy() {
             child: 2,
             src: 0x200,
             offset: 0x40,
-            bytes: 0x180
+            bytes: 0x180,
+            desc: d.bytes(),
         }
     );
     d.pe = 0;
@@ -590,4 +592,208 @@ fn the_four_tasks_of_probe2() {
         block,
         &sim_core::kernels::opaque_block(out, 128 * 128, bytes, 0)
     );
+}
+
+/// The argument area of `opcode` with each field of [`nu_rv::DESC_FIELDS`]
+/// set to its value in `values` (by name; the others 0).
+fn area(opcode: usize, values: &[(&str, u64)]) -> Vec<u8> {
+    let (_, fields) = nu_rv::DESC_FIELDS[opcode];
+    let mut a = vec![0u8; nu_rv::ARGS_BYTES[opcode] as usize];
+    for &(name, v) in values {
+        let f = fields
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("no field {name}"));
+        let o = f.offset as usize;
+        a[o..o + f.bytes as usize].copy_from_slice(&v.to_le_bytes()[..f.bytes as usize]);
+    }
+    a
+}
+
+#[test]
+fn the_field_table_is_the_decoders_layout() {
+    // Each field of DESC_FIELDS, written at its offset and size with a
+    // value of its own, is the value that decode reads for it; the fields
+    // of each opcode fit its argument area without overlapping.
+    for (op, (name, fields)) in nu_rv::DESC_FIELDS.iter().enumerate() {
+        let mut used = vec![false; nu_rv::ARGS_BYTES[op] as usize];
+        for f in fields.iter() {
+            for b in f.offset..f.offset + f.bytes {
+                assert!(!used[b as usize], "{name}.{}: overlaps", f.name);
+                used[b as usize] = true;
+            }
+        }
+    }
+    let b = two_p();
+    let abi = Abi::new(&b);
+    let (sm, pe_dma) = sm0(&b, &abi, "dma");
+    let (_, pe_atlas) = sm0(&b, &abi, "atlas");
+    let (_, pe_muon) = sm0(&b, &abi, "muon");
+    let desc = |opcode: u16, pe: u16, base: u64, args: Vec<u8>| Desc {
+        opcode,
+        pe,
+        flags: 1,
+        base: base >> 9,
+        bound: 64,
+        mask: u32::MAX,
+        deps: vec![],
+        args,
+    };
+    // DMA.
+    let a = area(
+        2,
+        &[
+            ("src", 0x10_0000_0000),
+            ("dst", sm + 0x200),
+            ("row_bytes", 0x40),
+            ("rows", 3),
+            ("src_stride", 0x100),
+            ("dst_stride", 0x80),
+        ],
+    );
+    let t = task(dec(&abi, &desc(2, pe_dma, sm, a)));
+    assert_eq!(
+        t.args,
+        Args::Dma {
+            src: Addr(0x10_0000_0000),
+            dst: Addr(sm + 0x200),
+            bytes: 3 * 0x40,
+            rows: Some(Rows {
+                count: 3,
+                bytes: 0x40,
+                src_stride: 0x100,
+                dst_stride: 0x80
+            }),
+        }
+    );
+    // Matmul: types A bf16 (0), B f32 (1), C fp8 (2); flags ACCUMULATE and KEEP.
+    let a = area(
+        3,
+        &[
+            ("a", sm),
+            ("b", sm + 0x1000),
+            ("a2", 0x80),
+            ("b2", (-0x40i32) as u32 as u64),
+            ("lda", 11),
+            ("ldb", 12),
+            ("ldc", 13),
+            ("m", 14),
+            ("n", 15),
+            ("k", 16),
+            ("types", 0x210),
+            ("flags", 3),
+        ],
+    );
+    let t = task(dec(&abi, &desc(3, pe_atlas, sm, a)));
+    assert_eq!(
+        t.args,
+        Args::Matmul {
+            a: Addr(sm),
+            b: Addr(sm + 0x1000),
+            a2: Some(Addr(sm + 0x80)),
+            b2: Some(Addr(sm + 0x1000 - 0x40)),
+            lda: 11,
+            ldb: 12,
+            ldc: 13,
+            m: 14,
+            n: 15,
+            k: 16,
+            in_dtype: Dtype::Bf16,
+            b_dtype: Dtype::F32,
+            out_dtype: Dtype::Fp8,
+            accumulate: true,
+            keep: true,
+            transpose_b: false,
+        }
+    );
+    // Matmul's TRANSPOSE_B bit (bit 2 of `flags`).
+    let bit = nu_rv::DESC_FIELDS[3]
+        .1
+        .iter()
+        .find(|f| f.name == "flags")
+        .unwrap()
+        .bits;
+    assert_eq!(bit, &[("ACCUMULATE", 0), ("KEEP", 1), ("TRANSPOSE_B", 2)]);
+    let a = area(
+        3,
+        &[
+            ("a", sm),
+            ("b", sm),
+            ("m", 1),
+            ("n", 1),
+            ("k", 1),
+            ("flags", 1 << 2),
+        ],
+    );
+    match task(dec(&abi, &desc(3, pe_atlas, sm, a))).args {
+        Args::Matmul {
+            transpose_b,
+            accumulate,
+            keep,
+            ..
+        } => {
+            assert_eq!((transpose_b, accumulate, keep), (true, false, false))
+        }
+        a => panic!("{a:?}"),
+    }
+    // Vector: the opaque kernel (0, 24 bytes) with its block at BLOCK.
+    let at = abi.node(NeutrinoId(0)).scratch.clone().unwrap().base + BLOCK as u64;
+    let a = area(4, &[("kernel", 0), ("args_bytes", 24), ("args", at)]);
+    let block: Vec<u8> = (0..24).collect();
+    let t = task(dec_with(&abi, &desc(4, pe_muon, sm, a), &block));
+    assert_eq!(t.args, Args::Vector { kernel: 0, block });
+    // Spawn and IMEM_COPY: done ranges in the root's sync-only space.
+    let done = 0x1_F000_0000_u64;
+    let a = area(
+        1,
+        &[
+            ("child", 1),
+            ("epoch", 7),
+            ("entry", 0x2a),
+            ("args", 0x1_F100_0100),
+        ],
+    );
+    let d = desc(1, 0, done, a);
+    match dec(&abi, &d).unwrap() {
+        Decoded::Spawn {
+            child,
+            epoch,
+            entry,
+            args,
+            bytes,
+            ..
+        } => {
+            assert_eq!((child, epoch, entry, args), (1, 7, 0x2a, 0x1_F100_0100));
+            assert_eq!(bytes, d.bytes());
+        }
+        r => panic!("{r:?}"),
+    }
+    let a = area(
+        5,
+        &[
+            ("src", 0x200),
+            ("child", 2),
+            ("offset", 0x40),
+            ("bytes", 0x180),
+        ],
+    );
+    let d = desc(5, 0xffff, done, a);
+    match dec(&abi, &d).unwrap() {
+        Decoded::ImemCopy {
+            child,
+            src,
+            offset,
+            bytes,
+            desc,
+            ..
+        } => {
+            assert_eq!((child, src, offset, bytes), (2, 0x200, 0x40, 0x180));
+            assert_eq!(desc, d.bytes());
+        }
+        r => panic!("{r:?}"),
+    }
+    // A task's descriptor bytes: the header, the keys and the area.
+    let a = area(2, &[("dst", sm), ("row_bytes", 0x40), ("rows", 1)]);
+    let d = desc(2, pe_dma, sm, a);
+    assert_eq!(task(dec(&abi, &d)).bytes, d.bytes());
 }

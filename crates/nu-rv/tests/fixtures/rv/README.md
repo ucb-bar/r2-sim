@@ -2,8 +2,8 @@
 
 Each image `NAME.bin` has an image file `NAME.toml` that loads it into
 the IMEM of the root node, for `r2sim run --config CONFIG --program rv
---image NAME.toml`. `hello.bin`, `three-level.bin` and `probe2.bin` run on
-configs/2p-smem.yaml, and `encoder.bin` runs on configs/2p.yaml. The
+--image NAME.toml`. `hello.bin`, `three-level.bin`, `probe2.bin`,
+`probe3.bin` and `fence.bin` run on configs/2p-smem.yaml, and `encoder.bin` runs on configs/2p.yaml. The
 golden check (`tools/golden.sh`) runs hello, three-level and the encoder.
 The images have ABI version 4 (keys with 32 bits of granule address): they
 were built by the r2-toolchain at its ABI version 4 (`r2-build --config
@@ -180,5 +180,63 @@ fn probe2(_: &Args) {
     let o = desc::muon(sm::PE_MUON, dst(out, BYTES), &op).with_deps([key(out, 1)]);
     unsafe { insn::invoke(o.addr()) };
     insn::wait(key(out, 2));
+}
+```
+
+`probe3.bin` (496 bytes) is `probe2.bin` with one more task after the
+2D copy: a matmul with split operands (`a2` and `b2` are 0x80000, the
+offset of SMEM bank 1), which depends on version 1 of A. The transposed
+matmul then depends on version 1 of C, the epilogue on version 2 of C,
+and the program waits for version 2 of `out`. Its record is at offset
+0x1a8 (entry 0x2a, name `probe_v3`, node type `root`). The raw trace
+tests (crates/r2sim/tests/trace_args.rs) read the argument area of each
+task and the argument blocks of the two Muon tasks.
+
+```rust
+    let mut split = desc::matmul(sm::PE_ATLAS, dst(c, BYTES), a, b, N, N, 64, desc::DT_BF16)
+        .with_deps([key(a, 1)]);
+    split.args.a2 = BANK as i32; // BANK = 0x8_0000
+    split.args.b2 = BANK as i32;
+    unsafe { insn::invoke(split.addr()) };
+```
+
+`fence.bin` (480 bytes) has a fence with open untracked tasks and a fence
+with none. The device program `device` (node type `root`, record at
+offset 0x198, entry 0x2a) starts `copies` on cluster 0 (node type `gpc`,
+a 264-byte image at offset 0x90 of the device image, entry 0x2a), with an
+8-byte argument struct. `copies` invokes two untracked copies on the
+cluster's DMA engine, 16 KiB and then 64 KiB, inside the cluster's HBM,
+and fences twice. Built by the r2-toolchain (`r2-build --config
+configs/2p-smem.yaml`) from this source:
+
+```rust
+const GRANULE: u64 = 1 << GRANULE_SHIFT;
+
+#[repr(C)]
+pub struct CopyArgs {
+    pub bytes: u64,
+}
+
+#[nu_program(node = gpc, stack = 2048)]
+fn copies(a: &CopyArgs) {
+    let hbm = insn::prefix() | gpc::HBM;
+    for (i, len) in [a.bytes, 4 * a.bytes].into_iter().enumerate() {
+        let to = hbm + 0x10_0000 * (i as u64 + 1);
+        let d = desc::dma(gpc::PE_DMA, dst(to, len), hbm, to, len).untracked();
+        unsafe { insn::invoke(d.addr()) };
+    }
+    insn::wait(0);
+    insn::wait(0);
+}
+
+#[nu_program(node = root, stack = 2048)]
+fn device(_: &Args) {
+    let sync = root::prefix() | root::SYNC;
+    let (copy, done) = (dst(sync, GRANULE), dst(sync + GRANULE, GRANULE));
+    // A `let`: the struct is on the stack, in the data scratch (a `&CopyArgs
+    // { .. }` would be a constant in the device's image).
+    let args = CopyArgs { bytes: 16384 };
+    insn::spawn(0, &copies, &args, copy, done);
+    insn::wait(key(sync + GRANULE, 0));
 }
 ```

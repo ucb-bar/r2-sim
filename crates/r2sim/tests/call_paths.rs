@@ -75,7 +75,7 @@ fn the_encoder_tasks_carry_their_call_paths() {
     let m: Value =
         serde_json::from_str(&std::fs::read_to_string(d.join("raw/manifest.json")).unwrap())
             .unwrap();
-    assert_eq!(m["version"], serde_json::json!([1, 11]));
+    assert_eq!(m["version"], serde_json::json!([1, 13]));
     let paths: Vec<Vec<u64>> = serde_json::from_value(m["call_paths"].clone()).unwrap();
     assert!(!paths.is_empty());
     assert!(paths.iter().all(|p| !p.is_empty()));

@@ -14,8 +14,8 @@ mod decode;
 mod program;
 
 pub use decode::{
-    decode, Decoded, ARGS_BYTES, OP_DMA, OP_IMEM_COPY, OP_JOIN, OP_MATMUL, OP_SPAWN, OP_VECTOR,
-    PE_IMEM,
+    decode, Decoded, DescField, FieldKind, ARGS_BYTES, DESC_FIELDS, OP_DMA, OP_IMEM_COPY, OP_JOIN,
+    OP_MATMUL, OP_SPAWN, OP_VECTOR, PE_IMEM,
 };
 pub use program::{find_record, launch, records, Record, RvProgram, DEFAULT_LIMIT};
 

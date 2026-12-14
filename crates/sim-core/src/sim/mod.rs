@@ -1900,6 +1900,16 @@ impl Sim {
                 if let Request::Fail(msg) = req {
                     return self.fatal(nu, None, FatalError::Invalid(msg));
                 }
+                // A program wait starts (the tracer's program waits): the
+                // site of an RV program's `nu.wait`, set with the request.
+                if let Request::Wait(key) = req {
+                    let site = n.mb.borrow_mut().wait_site.take();
+                    if let Some(t) = self.tracer.as_mut() {
+                        let (pc, path) = site.map_or((None, Vec::new()), |(pc, p)| (Some(pc), p));
+                        let key = (key != FENCE).then_some(key);
+                        t.program_wait(nu, key, pc, &path, self.now);
+                    }
+                }
                 self.start_request(nu, req);
             }
         }
@@ -2117,6 +2127,11 @@ impl Sim {
         let n = &mut self.nus[nu.0 as usize];
         n.state = ProgState::Busy;
         n.mb.borrow_mut().response = Some(r);
+        // The answer to a wait ends it (the tracer's program waits).
+        if matches!(n.call.0, "wait" | "fence") {
+            let now = self.now;
+            trace!(self, t => t.program_wait_end(nu, now));
+        }
         self.queue.push(self.now, Event::NuResume(nu));
     }
 
@@ -2275,6 +2290,7 @@ impl Sim {
                 deps,
                 pc,
                 call_path,
+                bytes,
             } => {
                 let n = &mut self.nus[nu.0 as usize];
                 let start = n.pending_spawn.take().expect("spawn program");
@@ -2308,8 +2324,9 @@ impl Sim {
                     inferred_version: None,
                     pc,
                     call_path,
-                    // A spawn writes no data: no plug-in receives it.
-                    bytes: Vec::new(),
+                    // The RV program's descriptor (the raw trace); a spawn
+                    // writes no data, so no plug-in receives it.
+                    bytes,
                     deps,
                     label: None,
                     args: Args::Spawn { child },

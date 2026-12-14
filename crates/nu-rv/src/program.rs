@@ -485,6 +485,7 @@ impl RvProgram {
                             epoch,
                             entry,
                             args,
+                            bytes,
                         }) => {
                             let Some(&nu) = ctx.children().get(child as usize) else {
                                 return fail(at(pc, self.past_children(&ctx, child))).await;
@@ -502,7 +503,7 @@ impl RvProgram {
                                 Some(entry as u64),
                             )));
                             let path = call_path(&hart);
-                            ctx.spawn_rv(nu, name, done, deps, pc, path, epoch, move |c| {
+                            ctx.spawn_rv(nu, name, done, deps, pc, path, bytes, epoch, move |c| {
                                 program.run(c)
                             })
                             .await;
@@ -515,6 +516,7 @@ impl RvProgram {
                             src,
                             offset,
                             bytes,
+                            desc,
                         }) => {
                             let Some(&nu) = ctx.children().get(child as usize) else {
                                 return fail(at(pc, self.past_children(&ctx, child))).await;
@@ -537,15 +539,20 @@ impl RvProgram {
                                 },
                                 pc: Some(pc),
                                 call_path: call_path(&hart),
-                                bytes: Vec::new(),
+                                bytes: desc,
                             };
                             ctx.invoke(d).await;
                             hart.set(rd, 0, 0);
                         }
                     }
                 }
-                Stop::Event(Event::Wait { key: 0, .. }) => ctx.fence().await,
-                Stop::Event(Event::Wait { key, .. }) => ctx.wait_key(self.abi.dep(key)).await,
+                Stop::Event(Event::Wait { key: 0, pc, .. }) => {
+                    ctx.fence_at(pc, call_path(&hart)).await
+                }
+                Stop::Event(Event::Wait { key, pc, .. }) => {
+                    ctx.wait_key_at(self.abi.dep(key), pc, call_path(&hart))
+                        .await
+                }
                 Stop::Event(Event::Version { base, counter, .. }) => {
                     ctx.version(base << self.abi.granule_shift, counter).await
                 }

@@ -283,6 +283,21 @@ pub trait Tracer {
     }
     /// The program of `nu` returned.
     fn program_return(&mut self, nu: NeutrinoId, time: Cycle) {}
+    /// The program of `nu` waits from `time`: on `key`, or the fence
+    /// (`None`). `pc` and `call_path`: the RV instruction (`nu.wait`) and
+    /// its call path; `None` and empty for a Rust program.
+    fn program_wait(
+        &mut self,
+        nu: NeutrinoId,
+        key: Option<Dep>,
+        pc: Option<u64>,
+        call_path: &[u32],
+        time: Cycle,
+    ) {
+    }
+    /// The wait of the program of `nu` ended: the program resumes at
+    /// `time`.
+    fn program_wait_end(&mut self, nu: NeutrinoId, time: Cycle) {}
     /// A program mark; `totals` gives the per-resource `[busy, culprit,
     /// delay]` cycles at this point (computed only if called).
     fn mark(
@@ -369,6 +384,21 @@ impl Tracer for Tee {
         self.0
             .iter_mut()
             .for_each(|t| t.program_start(nu, name, spawn, time));
+    }
+    fn program_wait(
+        &mut self,
+        nu: NeutrinoId,
+        key: Option<Dep>,
+        pc: Option<u64>,
+        call_path: &[u32],
+        time: Cycle,
+    ) {
+        self.0
+            .iter_mut()
+            .for_each(|t| t.program_wait(nu, key, pc, call_path, time));
+    }
+    fn program_wait_end(&mut self, nu: NeutrinoId, time: Cycle) {
+        self.0.iter_mut().for_each(|t| t.program_wait_end(nu, time));
     }
     fn program_return(&mut self, nu: NeutrinoId, time: Cycle) {
         self.0.iter_mut().for_each(|t| t.program_return(nu, time));
