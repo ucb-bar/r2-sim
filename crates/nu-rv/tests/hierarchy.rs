@@ -323,12 +323,14 @@ fn child_image(bytes: usize, name: &str, rec: usize) -> Vec<u8> {
     m
 }
 
-/// A SPAWN of the root on gpc0 at `entry`, done at sync + `done`.
+/// A SPAWN of the root on gpc0 at `entry`, done at sync + `done`; the
+/// arguments (none are read) at the root's data scratch, which a spawn
+/// requires to be readable.
 fn spawn(entry: u32, done: u64) -> Desc {
     let mut args = 0u16.to_le_bytes().to_vec();
     args.extend(0u16.to_le_bytes());
     args.extend(entry.to_le_bytes());
-    args.extend(0u64.to_le_bytes());
+    args.extend(SCRATCH.to_le_bytes());
     Desc {
         opcode: 1,
         pe: 0,

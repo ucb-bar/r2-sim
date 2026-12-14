@@ -1,4 +1,4 @@
-//! The raw trace 1.13 (trace-raw.md): the argument area of each task of an
+//! The raw trace 1.13 and 1.14 (trace-raw.md): the argument area of each task of an
 //! RV program (`descs`), the argument blocks of the Muon tasks and the
 //! argument structs of the started programs (`blocks`), and the waits of
 //! the RV programs (`waits`), with the manifest's `descriptor_abi`,
@@ -252,7 +252,7 @@ fn the_manifest_names_the_fields_of_each_opcode_and_the_kernels() {
     let d = dir("manifest");
     run(&d, "probe3", true, &[]);
     let m = manifest(&d);
-    assert_eq!(m["version"], serde_json::json!([1, 13]));
+    assert_eq!(m["version"], serde_json::json!([1, 14]));
     assert_eq!(m["descriptor_abi"], 4);
     // desc_fields: by the manifest's opcode names.
     let mut keys: Vec<&str> = m["desc_fields"]
@@ -540,7 +540,7 @@ fn a_window_keeps_the_records_of_its_tasks_and_waits() {
 fn the_record_filter_drops_the_new_files() {
     let d = dir("filter");
     run(&d, "probe3", true, &["--set", "trace.records=[tasks]"]);
-    for stem in ["descs", "blocks", "waits"] {
+    for stem in ["descs", "blocks", "waits", "spawn_args"] {
         assert!(!d.join(format!("raw/{stem}.bin")).exists(), "{stem}");
     }
 }
@@ -578,7 +578,7 @@ fn the_new_files_exist_when_empty() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    for stem in ["descs", "blocks", "waits"] {
+    for stem in ["descs", "blocks", "waits", "spawn_args"] {
         assert_eq!(
             std::fs::metadata(d.join(format!("raw/{stem}.bin")))
                 .unwrap()
@@ -603,4 +603,113 @@ fn the_trace_does_not_change_the_run() {
         run(&b, name, true, args);
         assert_eq!(stats(&a), stats(&b), "{name}");
     }
+}
+
+/// The `spawn_args` records (1.14): (gid, the whole argument struct); each
+/// record is zero-padded to a multiple of 8 bytes.
+fn spawn_args(d: &Path) -> Vec<(u32, Vec<u8>)> {
+    let b = std::fs::read(d.join("raw/spawn_args.bin")).unwrap();
+    let (mut out, mut at) = (Vec::new(), 0);
+    while at < b.len() {
+        let (gid, n) = (u32_at(&b, at), u32_at(&b, at + 4) as usize);
+        let end = at + 8 + n;
+        out.push((gid, b[at + 8..end].to_vec()));
+        let next = (8 + n).next_multiple_of(8) + at;
+        assert!(b[end..next].iter().all(|&x| x == 0), "padding");
+        at = next;
+    }
+    assert_eq!(at, b.len());
+    out
+}
+
+#[test]
+fn spawn_args_hold_the_whole_struct_of_each_started_program() {
+    let d = dir("spawn-args");
+    run(&d, "three-level", true, &["--functional", "builtin"]);
+    let m = manifest(&d);
+    assert_eq!(
+        m["records"]["spawn_args"],
+        serde_json::json!([["gid", "u32"], ["bytes", "u32"], ["data", "u8[bytes]"]])
+    );
+    // One record per spawn, in gid order, as the kind 1 blocks.
+    let args = spawn_args(&d);
+    let kind1: Vec<(u32, Vec<u8>)> = blocks(&d)
+        .into_iter()
+        .filter(|b| b.kind == 1)
+        .map(|b| (b.gid, b.data))
+        .collect();
+    assert_eq!(args, kind1);
+    assert_eq!(args.len(), 10);
+    // The fence fixture: its 8-byte struct, bytes = 16384.
+    let d = dir("spawn-args-fence");
+    run(&d, "fence", true, &[]);
+    let args = spawn_args(&d);
+    assert_eq!(args.len(), 1);
+    assert_eq!(args[0].1, 16384u64.to_le_bytes());
+}
+
+/// The summary of a dump.
+fn summary(d: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(d.join("raw/summary.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn a_normal_run_ended_finished() {
+    let d = dir("ended");
+    run(&d, "probe3", true, &[]);
+    let s = summary(&d);
+    assert_eq!(s["ended"], "finished");
+    assert!(s.get("panic").is_none());
+    assert!(s["end_time"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn a_panicking_run_writes_its_open_records_and_ended_panic() {
+    // R2SIM_TEST_PANIC_AT: r2sim panics at the first task completion at or
+    // after cycle 1000 of three-level (the device's and the clusters'
+    // programs are open, the SM matmuls complete from about 1500).
+    let d = dir("panic");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new(env!("CARGO_BIN_EXE_r2sim"))
+        .args(["run", "--config"])
+        .arg(root.join("../../configs/2p-smem.yaml"))
+        .args(["--program", "rv", "--functional", "builtin", "--image"])
+        .arg(root.join(FIXTURES).join("three-level.toml"))
+        .arg("--trace-raw")
+        .arg(d.join("raw"))
+        .env("R2SIM_TEST_PANIC_AT", "1000")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("R2SIM_TEST_PANIC_AT"));
+    let s = summary(&d);
+    assert_eq!(s["ended"], "panic");
+    assert!(s["panic"].as_str().unwrap().contains("R2SIM_TEST_PANIC_AT"));
+    assert_eq!(
+        (s["events"].is_null(), s["wall_seconds"].is_null()),
+        (true, true)
+    );
+    let end = s["end_time"].as_u64().unwrap();
+    assert!(end >= 1000);
+    // Every task, the open ones with null retire; all 11 programs, the
+    // device's without a return; the waits still open have a null end.
+    let m = manifest(&d);
+    let t = tasks(&d, &m);
+    assert_eq!(t.len(), 28);
+    let retire_null = records(&d, "tasks", 120)
+        .iter()
+        .filter(|r| u64_at(r, 80) == NULL64)
+        .count();
+    assert!(retire_null > 0);
+    let progs = records(&d, "programs", 32);
+    assert_eq!(progs.len(), 11);
+    let device: Vec<&Vec<u8>> = progs.iter().filter(|p| u16_at(p, 0) == 0).collect();
+    assert_eq!(device.len(), 1);
+    assert_eq!(u64_at(device[0], 24), NULL64, "the device program's end");
+    let ws = waits(&d);
+    assert!(ws.iter().any(|w| w.end == NULL64 && w.nu == 0));
+    assert_eq!(s["counts"]["tasks"], 28);
+    assert_eq!(s["counts"]["waits"].as_u64().unwrap() as usize, ws.len());
+    // The manifest has the images and call paths of the final write.
+    assert!(m["images"].as_array().is_some_and(|i| !i.is_empty()));
 }

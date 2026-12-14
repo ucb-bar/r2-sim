@@ -504,7 +504,13 @@ fn execute(
             };
             let (t, out) = traceraw::RawTracer::create(&opts, &b, &run)
                 .map_err(|e| format!("--trace-raw: {e}"))?;
-            b.sim.set_tracer(Box::new(t));
+            match panic_at() {
+                Some(at) => b.sim.set_tracer(Box::new(sim_core::tracer::Tee(vec![
+                    Box::new(t),
+                    Box::new(PanicAt(at)),
+                ]))),
+                None => b.sim.set_tracer(Box::new(t)),
+            }
             Some((dir.clone(), out))
         }
         None => None,
@@ -957,5 +963,23 @@ fn print_deadlock(stats: &Stats, nodes: &[String]) {
     }
     for s in stages {
         println!("  stage {}: {} messages", s.stage, s.messages);
+    }
+}
+
+/// For the tests of the raw trace after a panic: `R2SIM_TEST_PANIC_AT=N`
+/// makes r2sim panic at the first task completion at or after cycle N of
+/// a run with `--trace-raw`.
+fn panic_at() -> Option<u64> {
+    std::env::var("R2SIM_TEST_PANIC_AT").ok()?.parse().ok()
+}
+
+/// A tracer after the raw tracer that panics at its cycle ([`panic_at`]).
+struct PanicAt(u64);
+
+impl sim_core::tracer::Tracer for PanicAt {
+    fn task_complete(&mut self, gid: u64, time: sim_core::Cycle) {
+        if time >= self.0 {
+            panic!("R2SIM_TEST_PANIC_AT: task {gid} completes at cycle {time}");
+        }
     }
 }

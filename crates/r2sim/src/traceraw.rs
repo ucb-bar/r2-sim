@@ -24,6 +24,14 @@
 //!   dependency's producer at the wait's start; the fence's is the last
 //!   of the Neutrino's untracked tasks open at its start to complete.
 //!
+//! 1.14: `spawn_args.bin` holds the whole argument struct of each started
+//! program (records of variable length, `data` `u8[bytes]`, each padded
+//! to a multiple of 8 bytes), and `summary.json` has `ended`: "finished",
+//! "fatal" or "panic". On a panic the tracer's drop writes the open
+//! records and flushes the files as [`Tracer::finish`] does, and writes
+//! the summary with what it knows (`end_time`: the latest event time it
+//! saw; the panic message).
+//!
 //! The writer holds the descs and kind 0 blocks of a windowed dump until
 //! the end (the window keeps a task by its whole lifetime), a kind 1 block
 //! while an earlier spawn's program has not started (gid order), and all
@@ -32,7 +40,8 @@
 //! under the producer's mask.
 //! The dump is `manifest.json` (written before the run), `strings.txt`,
 //! one file of fixed-size little-endian records per record type, and
-//! `summary.json` (written after the run, also after a fatal error).
+//! `summary.json` (written after the run, also after a fatal error or a
+//! panic).
 //!
 //! The writer is a [`Tracer`]: it only observes. Records are encoded into
 //! fixed arrays (no allocation per record) and appended to a 1 MiB
@@ -187,6 +196,9 @@ const BLOCKS: &[(&str, &str)] = &[
     ("pad2", "u16"),
     ("data", "u8[96]"),
 ];
+/// `spawn_args.bin` (1.14): variable-length records, `data` is `bytes`
+/// long, and each record is zero-padded to a multiple of 8 bytes.
+const SPAWN_ARGS: &[(&str, &str)] = &[("gid", "u32"), ("bytes", "u32"), ("data", "u8[bytes]")];
 const WAITS: &[(&str, &str)] = &[
     ("start", "u64"),
     ("end", "u64"),
@@ -204,7 +216,8 @@ const WAITS: &[(&str, &str)] = &[
 type Layout = &'static [(&'static str, &'static str)];
 
 /// The record types: file stem, layout and record size.
-pub const RECORDS: [(&str, Layout, usize); 10] = [
+/// (file stem, layout, record bytes; 0 for a variable length).
+pub const RECORDS: [(&str, Layout, usize); 11] = [
     ("tasks", TASKS, 120),
     ("chunks", CHUNKS, 32),
     ("deps", DEPS, 24),
@@ -215,6 +228,7 @@ pub const RECORDS: [(&str, Layout, usize); 10] = [
     ("descs", DESCS, 56),
     ("blocks", BLOCKS, 108),
     ("waits", WAITS, 48),
+    ("spawn_args", SPAWN_ARGS, 0),
 ];
 const T_TASKS: usize = 0;
 const T_CHUNKS: usize = 1;
@@ -226,6 +240,7 @@ const T_ENTRIES: usize = 6;
 const T_DESCS: usize = 7;
 const T_BLOCKS: usize = 8;
 const T_WAITS: usize = 9;
+const T_SPAWN_ARGS: usize = 10;
 
 /// One record being encoded: little-endian fields in layout order.
 struct Rec<const N: usize> {
@@ -396,9 +411,19 @@ impl Sink {
 
 /// The record types of [`Filter::records`]: the files, and `messages`
 /// (the protocol message records of `charges.bin`).
-pub const RECORD_TYPES: [&str; 11] = [
-    "tasks", "chunks", "deps", "charges", "messages", "programs", "marks", "entries", "descs",
-    "blocks", "waits",
+pub const RECORD_TYPES: [&str; 12] = [
+    "tasks",
+    "chunks",
+    "deps",
+    "charges",
+    "messages",
+    "programs",
+    "marks",
+    "entries",
+    "descs",
+    "blocks",
+    "waits",
+    "spawn_args",
 ];
 
 /// Which records the dump keeps (r2sim spec Section 11.5, trace-raw.md
@@ -516,10 +541,10 @@ pub struct RunInfo {
 }
 
 /// The result of the dump, read after the run.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Outcome {
     /// Records written per record type (order of [`RECORDS`]).
-    pub counts: [u64; 10],
+    pub counts: [u64; 11],
     /// The first write error.
     pub error: Option<String>,
 }
@@ -610,11 +635,16 @@ type EntryKey = (u32, u8, u64);
 
 /// The raw trace writer.
 pub struct RawTracer {
-    files: [Option<Sink>; 10],
+    /// True once the open records are written and the files flushed
+    /// ([`Tracer::finish`], or the drop after a panic).
+    closed: bool,
+    /// The latest event time seen (the summary's `end_time` after a panic).
+    last_time: Cycle,
+    files: [Option<Sink>; 11],
     strings: BufWriter<File>,
     string_ids: HashMap<String, u32>,
     out: Rc<RefCell<Outcome>>,
-    counts: [u64; 10],
+    counts: [u64; 11],
     error: Option<std::io::Error>,
     /// Real resources; unlimited links have ids from here on.
     unlimited: HashMap<Link, u16>,
@@ -689,6 +719,9 @@ pub struct RawTracer {
     /// Raw 1.13: the record types kept.
     descs_on: bool,
     blocks_on: bool,
+    spawn_args_on: bool,
+    /// Held `spawn_args` records (1.14), as `held_blocks`.
+    held_args: BTreeMap<u64, Vec<u8>>,
     waits_on: bool,
     /// `descs` records held until the end, by gid (with a window, which
     /// decides a task's record only at its retire).
@@ -802,6 +835,7 @@ impl RawTracer {
         b: &Built,
         run: &RunInfo,
     ) -> Result<(Self, Rc<RefCell<Outcome>>), String> {
+        watch_panics();
         let ctx = |e: std::io::Error| format!("{}: {e}", o.dir.display());
         let topo = b.sim.topology();
         let f = &o.filter;
@@ -848,7 +882,7 @@ impl RawTracer {
             .collect();
         let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
         std::fs::write(o.dir.join("manifest.json"), text).map_err(ctx)?;
-        let mut files: [Option<Sink>; 10] = Default::default();
+        let mut files: [Option<Sink>; 11] = Default::default();
         let (charges, messages) = (f.keeps("charges"), f.keeps("messages"));
         for (i, (stem, _, _)) in RECORDS.iter().enumerate() {
             let on = f.keeps(stem) || (i == T_CHARGES && messages);
@@ -867,7 +901,9 @@ impl RawTracer {
             strings,
             string_ids: HashMap::new(),
             out: out.clone(),
-            counts: [0; 10],
+            closed: false,
+            last_time: 0,
+            counts: [0; 11],
             error: None,
             unlimited,
             topo: topo.links_only(),
@@ -915,6 +951,8 @@ impl RawTracer {
             deps_on: f.keeps("deps"),
             descs_on: f.keeps("descs"),
             blocks_on: f.keeps("blocks"),
+            spawn_args_on: f.keeps("spawn_args"),
+            held_args: BTreeMap::new(),
             waits_on: f.keeps("waits"),
             held_descs: BTreeMap::new(),
             held_blocks: BTreeMap::new(),
@@ -1164,6 +1202,17 @@ impl RawTracer {
         self.flush_blocks();
     }
 
+    /// Holds the `spawn_args` record (1.14) of spawn `gid`: the whole
+    /// argument struct, zero-padded to a multiple of 8 bytes.
+    fn hold_args(&mut self, gid: u64, data: &[u8]) {
+        let mut r = Vec::with_capacity((8 + data.len()).next_multiple_of(8));
+        r.extend((gid as u32).to_le_bytes());
+        r.extend((data.len() as u32).to_le_bytes());
+        r.extend(data);
+        r.resize(r.len().next_multiple_of(8), 0);
+        self.held_args.insert(gid, r);
+    }
+
     /// Writes the held `blocks` records below the first RV spawn whose
     /// program has not started (all of them without one); none with a
     /// window, which decides at the end.
@@ -1178,6 +1227,13 @@ impl RawTracer {
             }
             let r = self.held_blocks.remove(&gid).expect("a held record");
             self.emit(T_BLOCKS, &r);
+        }
+        while let Some((&gid, _)) = self.held_args.first_key_value() {
+            if gid >= limit {
+                break;
+            }
+            let r = self.held_args.remove(&gid).expect("a held record");
+            self.emit(T_SPAWN_ARGS, &r);
         }
     }
 
@@ -1500,6 +1556,7 @@ impl RawTracer {
 
 impl Tracer for RawTracer {
     fn task_invoke(&mut self, e: &TaskEntered) {
+        self.last_time = self.last_time.max(e.time);
         let d = e.desc;
         // An IMEM copy runs on the instruction DMA of its node (1.10).
         let pe = match d.opcode {
@@ -1557,13 +1614,14 @@ impl Tracer for RawTracer {
                 if let Args::Vector { kernel, block } = &d.args {
                     self.hold_block(e.gid, 0, Some(*kernel as u16), block);
                 }
-                if d.opcode == OpcodeId::SPAWN && d.bytes.len() >= 24 {
-                    let keys = u16::from_le_bytes([d.bytes[6], d.bytes[7]]) as usize;
-                    if let Some(a) = d.bytes.get(24 + 8 * keys..24 + 8 * keys + 16) {
-                        let entry = u32::from_le_bytes(a[4..8].try_into().expect("4 bytes"));
-                        let args = u64::from_le_bytes(a[8..16].try_into().expect("8 bytes"));
-                        self.spawns.insert(e.gid, (entry as u64, args));
-                    }
+            }
+            let started = self.blocks_on || self.spawn_args_on;
+            if started && d.opcode == OpcodeId::SPAWN && d.bytes.len() >= 24 {
+                let keys = u16::from_le_bytes([d.bytes[6], d.bytes[7]]) as usize;
+                if let Some(a) = d.bytes.get(24 + 8 * keys..24 + 8 * keys + 16) {
+                    let entry = u32::from_le_bytes(a[4..8].try_into().expect("4 bytes"));
+                    let args = u64::from_le_bytes(a[8..16].try_into().expect("8 bytes"));
+                    self.spawns.insert(e.gid, (entry as u64, args));
                 }
             }
         }
@@ -1652,18 +1710,21 @@ impl Tracer for RawTracer {
     }
 
     fn task_ready(&mut self, gid: u64, time: Cycle) {
+        self.last_time = self.last_time.max(time);
         if let Some(t) = self.tasks.get_mut(&gid) {
             t.ready = Some(time);
         }
     }
 
     fn task_issue(&mut self, gid: u64, time: Cycle, _chunks: usize) {
+        self.last_time = self.last_time.max(time);
         if let Some(t) = self.tasks.get_mut(&gid) {
             t.issue = Some(time);
         }
     }
 
     fn task_complete(&mut self, gid: u64, time: Cycle) {
+        self.last_time = self.last_time.max(time);
         if let Some(t) = self.tasks.get_mut(&gid) {
             t.complete = Some(time);
         }
@@ -1688,6 +1749,7 @@ impl Tracer for RawTracer {
     }
 
     fn task_retire(&mut self, gid: u64, time: Cycle) {
+        self.last_time = self.last_time.max(time);
         if self.spawns.remove(&gid).is_some() {
             self.flush_blocks();
         }
@@ -1731,6 +1793,7 @@ impl Tracer for RawTracer {
     }
 
     fn charge(&mut self, c: &Charge, who: Who) {
+        self.last_time = self.last_time.max(c.start);
         if !(if matches!(who, Who::Message { .. }) {
             self.messages
         } else {
@@ -1898,6 +1961,7 @@ impl Tracer for RawTracer {
     }
 
     fn program_start(&mut self, nu: NeutrinoId, name: &'static str, spawn: Option<u64>, t: Cycle) {
+        self.last_time = self.last_time.max(t);
         let id = self.string(name);
         let image = self.image_of(nu);
         self.programs.insert(nu.0, (id, spawn, t, image));
@@ -1905,7 +1969,15 @@ impl Tracer for RawTracer {
         if let Some((entry, args)) = spawn.and_then(|g| self.spawns.remove(&g)) {
             let gid = spawn.expect("a spawn");
             match self.start_args(nu, entry, args) {
-                Some(data) => self.hold_block(gid, 1, None, &data),
+                Some(data) => {
+                    if self.spawn_args_on {
+                        self.hold_args(gid, &data);
+                    }
+                    if self.blocks_on {
+                        self.hold_block(gid, 1, None, &data);
+                    }
+                    self.flush_blocks();
+                }
                 None => self.flush_blocks(),
             }
         }
@@ -1946,12 +2018,14 @@ impl Tracer for RawTracer {
     }
 
     fn program_wait_end(&mut self, nu: NeutrinoId, time: Cycle) {
+        self.last_time = self.last_time.max(time);
         if let Some(w) = self.open_waits.remove(&nu.0) {
             self.close_wait(nu.0, w, Some(time));
         }
     }
 
     fn program_return(&mut self, nu: NeutrinoId, time: Cycle) {
+        self.last_time = self.last_time.max(time);
         if let Some(p) = self.programs.remove(&nu.0) {
             if self.keep_nu[nu.0 as usize] && self.in_window(p.2, time) {
                 self.write_program(nu.0, p, Some(time));
@@ -1976,6 +2050,49 @@ impl Tracer for RawTracer {
     }
 
     fn finish(mut self: Box<Self>, _stats: &mut Stats) {
+        self.close();
+    }
+}
+
+impl Drop for RawTracer {
+    /// After a panic (the run did not reach [`Tracer::finish`]): the open
+    /// records, the flushed files and a `summary.json` with `ended`
+    /// "panic". A second panic while closing is caught, so that the files
+    /// that are already flushed stay.
+    fn drop(&mut self) {
+        // Only a panic: a tracer dropped without a run (an error after its
+        // creation, for example of `--port-trace`) writes no summary.
+        if self.closed || !std::thread::panicking() {
+            return;
+        }
+        let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.close()));
+        let out = self.out.try_borrow().map(|o| o.clone()).unwrap_or_default();
+        let mut out = out;
+        if closed.is_err() {
+            out.error
+                .get_or_insert("the raw trace panicked while it closed".into());
+        }
+        let summary = Summary {
+            end_time: Some(self.last_time),
+            events: None,
+            wall: None,
+            fatal: Value::Null,
+            ended: Ended::Panic,
+            panic: panic_message(),
+        };
+        if let Err(e) = summary.write(&self.dir, &out, &[]) {
+            eprintln!("raw trace: {e}");
+        }
+    }
+}
+
+impl RawTracer {
+    /// Writes the open records and flushes the files, once.
+    fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
         // Open records: tasks that did not retire, deps never resolved,
         // programs that did not return.
         let mut open: Vec<(u64, OpenTask)> = self.tasks.iter().map(|(g, t)| (*g, *t)).collect();
@@ -2059,6 +2176,12 @@ impl Tracer for RawTracer {
         for (gid, r) in held {
             if keeps(gid) {
                 self.emit(T_BLOCKS, &r);
+            }
+        }
+        let held: Vec<_> = std::mem::take(&mut self.held_args).into_iter().collect();
+        for (gid, r) in held {
+            if keeps(gid) {
+                self.emit(T_SPAWN_ARGS, &r);
             }
         }
         let mut waits = std::mem::take(&mut self.waits);
@@ -2565,7 +2688,7 @@ fn manifest(b: &Built, run: &RunInfo, unlimited: &HashMap<Link, u16>, f: &Filter
         .collect();
     json!({
         "format": "r2raw",
-        "version": [1, 13],
+        "version": [1, 14],
         "descriptor_abi": sim_core::abi::VERSION,
         "desc_fields": desc_fields(sim),
         "kernels": kernels_json(),
@@ -2710,7 +2833,73 @@ pub struct PhaseRow<'a> {
     pub bound_by: &'a str,
 }
 
-/// Writes `summary.json` after the run (also after a fatal error).
+/// How a run ended (`summary.json` `ended`, 1.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// The run ended normally.
+    Finished,
+    /// The run stopped on a fatal error, a deadlock included.
+    Fatal,
+    /// r2sim panicked; the tracer's drop wrote the open records.
+    Panic,
+}
+
+impl Ended {
+    fn name(self) -> &'static str {
+        match self {
+            Ended::Finished => "finished",
+            Ended::Fatal => "fatal",
+            Ended::Panic => "panic",
+        }
+    }
+}
+
+/// The run-level fields of `summary.json`; `None` (null) for what a
+/// panicking run does not know.
+struct Summary {
+    end_time: Option<u64>,
+    events: Option<u64>,
+    wall: Option<f64>,
+    fatal: Value,
+    ended: Ended,
+    panic: Option<String>,
+}
+
+impl Summary {
+    fn write(&self, dir: &Path, out: &Outcome, phases: &[PhaseRow]) -> Result<(), String> {
+        let mut counts = serde_json::Map::new();
+        for (i, (stem, _, _)) in RECORDS.iter().enumerate() {
+            counts.insert(stem.to_string(), json!(out.counts[i]));
+        }
+        let phases: Vec<Value> = phases
+            .iter()
+            .map(|p| {
+                json!({
+                    "stage": p.stage, "name": p.name, "layer": p.layer, "start": p.start,
+                    "end": p.end, "estimate": p.estimate, "roofline": p.roofline,
+                    "bound_by": p.bound_by,
+                })
+            })
+            .collect();
+        let mut v = json!({
+            "end_time": self.end_time, "events": self.events, "wall_seconds": self.wall,
+            "counts": counts,
+            "fatal": self.fatal,
+            "write_error": out.error,
+            "phases": phases,
+            "ended": self.ended.name(),
+        });
+        if self.ended == Ended::Panic {
+            v["panic"] = json!(self.panic);
+        }
+        let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("summary.json"), text)
+            .map_err(|e| format!("{}: {e}", dir.display()))
+    }
+}
+
+/// Writes `summary.json` after the run (also after a fatal error):
+/// `ended` "finished" or "fatal".
 pub fn write_summary(
     dir: &Path,
     stats: &Stats,
@@ -2718,29 +2907,52 @@ pub fn write_summary(
     out: &Outcome,
     phases: &[PhaseRow],
 ) -> Result<(), String> {
-    let mut counts = serde_json::Map::new();
-    for (i, (stem, _, _)) in RECORDS.iter().enumerate() {
-        counts.insert(stem.to_string(), json!(out.counts[i]));
+    Summary {
+        end_time: Some(stats.end_time),
+        events: Some(stats.events),
+        wall: Some(wall),
+        fatal: serde_json::to_value(&stats.fatal).map_err(|e| e.to_string())?,
+        ended: if stats.fatal.is_some() {
+            Ended::Fatal
+        } else {
+            Ended::Finished
+        },
+        panic: None,
     }
-    let phases: Vec<Value> = phases
-        .iter()
-        .map(|p| {
-            json!({
-                "stage": p.stage, "name": p.name, "layer": p.layer, "start": p.start,
-                "end": p.end, "estimate": p.estimate, "roofline": p.roofline,
-                "bound_by": p.bound_by,
-            })
-        })
-        .collect();
-    let v = json!({
-        "end_time": stats.end_time, "events": stats.events, "wall_seconds": wall,
-        "counts": counts,
-        "fatal": serde_json::to_value(&stats.fatal).map_err(|e| e.to_string())?,
-        "write_error": out.error,
-        "phases": phases,
+    .write(dir, out, phases)
+}
+
+/// The message of the last panic of this process, which [`watch_panics`]
+/// keeps (`summary.json` `panic`).
+static PANIC_MESSAGE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn panic_message() -> Option<String> {
+    PANIC_MESSAGE.lock().ok().and_then(|m| m.clone())
+}
+
+/// Keeps the message and location of a panic for the raw summary, then
+/// runs the previous panic hook (which prints it). Installed once, by the
+/// first raw tracer.
+fn watch_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let text = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "(no message)".into());
+            let at = info
+                .location()
+                .map_or(String::new(), |l| format!(" at {}:{}", l.file(), l.line()));
+            if let Ok(mut m) = PANIC_MESSAGE.lock() {
+                *m = Some(format!("{text}{at}"));
+            }
+            previous(info);
+        }));
     });
-    let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("summary.json"), text).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 #[cfg(test)]
@@ -2756,9 +2968,11 @@ mod tests {
             "u64" => 8,
             "u8[48]" => 48,
             "u8[96]" => 96,
+            // A variable length: the record has no fixed size.
+            "u8[bytes]" => 0,
             _ => panic!("{t}"),
         };
-        for (stem, layout, n) in RECORDS {
+        for (stem, layout, n) in RECORDS.into_iter().filter(|r| r.2 > 0) {
             let sum: usize = layout.iter().map(|f| size(f.1)).sum();
             assert_eq!(sum, n, "{stem}");
         }

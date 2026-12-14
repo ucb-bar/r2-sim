@@ -3,7 +3,7 @@
 Each image `NAME.bin` has an image file `NAME.toml` that loads it into
 the IMEM of the root node, for `r2sim run --config CONFIG --program rv
 --image NAME.toml`. `hello.bin`, `three-level.bin`, `probe2.bin`,
-`probe3.bin` and `fence.bin` run on configs/2p-smem.yaml, and `encoder.bin` runs on configs/2p.yaml. The
+`probe3.bin`, `fence.bin` and `literal.bin` run on configs/2p-smem.yaml, and `encoder.bin` runs on configs/2p.yaml. The
 golden check (`tools/golden.sh`) runs hello, three-level and the encoder.
 The images have ABI version 4 (keys with 32 bits of granule address): they
 were built by the r2-toolchain at its ABI version 4 (`r2-build --config
@@ -237,6 +237,33 @@ fn device(_: &Args) {
     // { .. }` would be a constant in the device's image).
     let args = CopyArgs { bytes: 16384 };
     insn::spawn(0, &copies, &args, copy, done);
+    insn::wait(key(sync + GRANULE, 0));
+}
+```
+
+`literal.bin` (440 bytes) is a spawn whose argument struct no program
+can read: the device passes a struct literal, `&CopyArgs { bytes: 16384
+}`, which the compiler makes a constant in the device's IMEM (offset
+0x168). The run stops at the spawn (pc 0x80) with an error that names
+the address, the 8 bytes of the cluster program's `args_bytes` and the
+likely cause. Records: `device` (node type `root`, entry 0x2a) and
+`copy_once` (node type `gpc`, entry 0x2a, embedded in the device image).
+
+```rust
+#[nu_program(node = gpc, stack = 2048)]
+fn copy_once(a: &CopyArgs) {
+    let hbm = insn::prefix() | gpc::HBM;
+    let to = hbm + 0x10_0000;
+    let d = desc::dma(gpc::PE_DMA, dst(to, a.bytes), hbm, to, a.bytes);
+    unsafe { insn::invoke(d.addr()) };
+    insn::wait(key(to, 1));
+}
+
+#[nu_program(node = root, stack = 2048)]
+fn device(_: &Args) {
+    let sync = root::prefix() | root::SYNC;
+    let (copy, done) = (dst(sync, GRANULE), dst(sync + GRANULE, GRANULE));
+    insn::spawn(0, &copy_once, &CopyArgs { bytes: 16384 }, copy, done);
     insn::wait(key(sync + GRANULE, 0));
 }
 ```

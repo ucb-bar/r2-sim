@@ -135,6 +135,9 @@ pub struct RvProgram {
     done: u64,
     /// Instructions after which the run stops.
     limit: u64,
+    /// The spawn that started the program: the parent's path and the pc
+    /// of its `nu.invoke` (`None` for the root).
+    spawned_at: Option<(String, u64)>,
 }
 
 /// The value at hand for the repeat of a load or store that left the
@@ -358,6 +361,7 @@ impl RvProgram {
             args,
             done: 0,
             limit,
+            spawned_at: None,
         }
     }
 
@@ -397,6 +401,19 @@ impl RvProgram {
                 }
             }
         };
+        // A spawned program, now that its image is in its IMEM: its whole
+        // argument struct is readable (the spawn checked what it knew).
+        if let Some((parent, pc)) = &self.spawned_at {
+            if let Some(n) = args_bytes(&self.abi, &[me], me, entry) {
+                if n > 0 && !self.abi.readable(self.args, n) {
+                    let msg = unreadable_args(self.args, Some(n));
+                    return fail(format!(
+                        "started by the spawn at pc {pc:#x} of {parent}: {msg}"
+                    ))
+                    .await;
+                }
+            }
+        }
         {
             let mut mem = core.mem.borrow_mut();
             let s = mem.scratch();
@@ -490,12 +507,22 @@ impl RvProgram {
                             let Some(&nu) = ctx.children().get(child as usize) else {
                                 return fail(at(pc, self.past_children(&ctx, child))).await;
                             };
+                            // The child reads its arguments at `args`: a
+                            // global address that a load or DMA can read.
+                            // Their size: the child's record, when the
+                            // parent's IMEM (an embedded image) or the
+                            // child's holds it; else the first byte.
+                            let size = args_bytes(&self.abi, &[me, nu], nu, entry as u64);
+                            if size != Some(0) && !self.abi.readable(args, size.unwrap_or(1)) {
+                                return fail(at(pc, unreadable_args(args, size))).await;
+                            }
                             let program = RvProgram {
                                 abi: self.abi.clone(),
                                 entry: Some(entry as u64),
                                 args,
                                 done: done.base >> self.abi.granule_shift,
                                 limit: self.limit,
+                                spawned_at: Some((node.path.clone(), pc)),
                             };
                             let name = ProgramName::AtStart(Box::new(record_name(
                                 &self.abi,
@@ -607,6 +634,32 @@ fn loaded_records(mem: &mut CoreMem, node: &str) -> Vec<Record> {
     let n = mem.image.as_ref().map_or(usize::MAX, |i| i.bytes as usize);
     let imem = mem.imem();
     find_record(&imem[..n.min(imem.len())], node)
+}
+
+/// The `args_bytes` of the program with `entry` for node `child`: from its
+/// records (of the child's node type) in the IMEMs of `nodes`, when they
+/// all give one size; `None` without a record or when they disagree (a
+/// stale record of an earlier image).
+fn args_bytes(abi: &Abi, nodes: &[NeutrinoId], child: NeutrinoId, entry: u64) -> Option<u64> {
+    let t = abi::node_type(&abi.node(child).path);
+    let mut sizes = nodes.iter().flat_map(|&n| {
+        find_record(abi.node(n).core.mem.borrow_mut().imem(), t)
+            .into_iter()
+            .filter(|r| r.entry == entry)
+            .map(|r| r.args_bytes as u64)
+    });
+    let n = sizes.next()?;
+    sizes.all(|m| m == n).then_some(n)
+}
+
+/// The error of spawn arguments that no program can read: `bytes` of them
+/// at `args` (`None`: their first byte) lie in no data scratch or memory.
+fn unreadable_args(args: u64, bytes: Option<u64>) -> String {
+    let what = bytes.map_or(String::new(), |n| format!(" ({n} bytes)"));
+    format!(
+        "the spawn's arguments at {args:#x}{what} are in no data scratch or memory (a struct \
+         literal that the compiler made a constant in the IMEM? bind it with `let`)"
+    )
 }
 
 /// The name of the program that starts on `nu`: the record of the node's

@@ -88,7 +88,7 @@ fn the_three_level_dump() {
             image.to_str().unwrap(),
         ],
     );
-    assert_eq!(m["version"], serde_json::json!([1, 13]));
+    assert_eq!(m["version"], serde_json::json!([1, 14]));
     // Three images in order of first use.
     let images = m["images"].as_array().unwrap();
     let want = [

@@ -50,6 +50,9 @@ pub struct Abi {
     pub key_bits: u32,
     /// Indexed by [`NeutrinoId`].
     pub nodes: Vec<NodeAbi>,
+    /// The ranges of the configuration's memory blocks and of its address
+    /// hashes (the linear views of an interleaved memory).
+    pub memory: Vec<nu_model::Range>,
 }
 
 impl Abi {
@@ -69,10 +72,18 @@ impl Abi {
                 }
             })
             .collect();
+        let memory = b
+            .sim
+            .memories()
+            .iter()
+            .map(|m| m.range)
+            .chain(b.sim.hashes().map(|h| h.range))
+            .collect();
         Self {
             granule_shift: abi::granule_shift(b),
             key_bits: abi::key_addr_bits(b),
             nodes,
+            memory,
         }
     }
 
@@ -82,6 +93,21 @@ impl Abi {
             .iter()
             .position(|n| n.own.base <= addr && addr < n.own.bound)
             .map(|i| NeutrinoId(i as u32))
+    }
+
+    /// True when `[addr, addr + bytes)` lies in one data scratch or in one
+    /// memory block (or address hash): a range that a program can read
+    /// with a load or a DMA.
+    pub fn readable(&self, addr: u64, bytes: u64) -> bool {
+        let Some(end) = addr.checked_add(bytes.max(1)) else {
+            return false;
+        };
+        let inside = |r: &nu_model::Range| r.base <= addr && end <= r.bound;
+        self.nodes
+            .iter()
+            .filter_map(|n| n.scratch.as_ref().ok())
+            .any(inside)
+            || self.memory.iter().any(inside)
     }
 
     /// The node `nu`.
