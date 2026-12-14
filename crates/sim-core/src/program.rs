@@ -197,18 +197,28 @@ pub struct CoreMem {
     scratch_bytes: u64,
     imem: Vec<u8>,
     scratch: Vec<u8>,
-    /// The image at offset 0 of the IMEM: the last image load or IMEM
-    /// copy there.
-    pub image: Option<ImemImage>,
+    /// The images placed in the IMEM, by increasing base: each image load
+    /// or IMEM copy places one, and the images that it overlaps leave
+    /// ([`CoreMem::place`]).
+    pub images: Vec<ImemImage>,
 }
 
-/// An image placed at offset 0 of an IMEM: its bytes, and for an image
-/// of the memory image (`--image`) its file and node; none for a copy.
+/// An image placed in an IMEM: its IMEM offset (`base`, the address it
+/// is linked at), its bytes, and for an image of the memory image
+/// (`--image`) its file and node; none for a copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImemImage {
+    pub base: u64,
     pub bytes: u64,
     pub file: Option<String>,
     pub node: Option<String>,
+}
+
+impl ImemImage {
+    /// Its IMEM offsets.
+    pub fn range(&self) -> std::ops::Range<u64> {
+        self.base..self.base + self.bytes
+    }
 }
 
 impl CoreMem {
@@ -226,6 +236,25 @@ impl CoreMem {
             self.imem = vec![0; self.imem_bytes as usize];
         }
         &mut self.imem
+    }
+
+    /// Places `image` in the IMEM: the images that it overlaps leave (a
+    /// partly overwritten image no longer holds its program). An image of
+    /// no bytes places nothing.
+    pub fn place(&mut self, image: ImemImage) {
+        if image.bytes == 0 {
+            return;
+        }
+        let r = image.range();
+        self.images
+            .retain(|i| i.range().end <= r.start || r.end <= i.base);
+        let at = self.images.partition_point(|i| i.base < image.base);
+        self.images.insert(at, image);
+    }
+
+    /// The placed image that holds IMEM offset `addr`.
+    pub fn image_at(&self, addr: u64) -> Option<&ImemImage> {
+        self.images.iter().find(|i| i.range().contains(&addr))
     }
 
     /// The data scratch.

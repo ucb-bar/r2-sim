@@ -659,18 +659,20 @@ impl Image {
         let blocks = b.sim.functional_blocks();
         let sync_only = b.sim.sync_only_ranges().to_vec();
         for e in &self.entries {
-            // An image at offset 0 of an IMEM: the IMEM's image, for the
-            // raw trace.
+            // An image in an IMEM, from its lowest segment to the end of
+            // its highest: placed, for the program names and the raw trace.
             if let Target::Imem(nu) = e.target {
-                if e.segments.iter().any(|s| s.addr == 0) {
-                    let end = e
-                        .segments
-                        .iter()
-                        .map(|s| s.addr + s.bytes.len() as u64)
-                        .max();
+                let base = e.segments.iter().map(|s| s.addr).min();
+                let end = e
+                    .segments
+                    .iter()
+                    .map(|s| s.addr + s.bytes.len() as u64)
+                    .max();
+                if let (Some(base), Some(end)) = (base, end) {
                     let (core, path) = &self.cores[&nu.0];
-                    core.mem.borrow_mut().image = Some(sim_core::ImemImage {
-                        bytes: end.unwrap_or(0),
+                    core.mem.borrow_mut().place(sim_core::ImemImage {
+                        base,
+                        bytes: end - base,
                         file: e.file.clone(),
                         node: Some(path.clone()),
                     });

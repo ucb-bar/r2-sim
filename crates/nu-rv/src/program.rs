@@ -98,17 +98,25 @@ pub fn find_record(imem: &[u8], node: &str) -> Vec<Record> {
 /// that the start of an older image can name its version), reserved 0,
 /// an entry inside the image, and NUL-padded names.
 pub fn records(imem: &[u8]) -> Vec<Record> {
+    records_at(imem, 0)
+}
+
+/// The program records of `image`, an image linked at IMEM offset
+/// `base` (its records' `at` and `entry` are IMEM offsets), as
+/// [`records`].
+pub fn records_at(image: &[u8], base: u64) -> Vec<Record> {
     let n = abi::RECORD_BYTES as usize;
+    let inside = base..base + image.len() as u64;
     let mut out = Vec::new();
     let mut at = 0;
-    while at + n <= imem.len() {
-        let r = &imem[at..at + n];
+    while at + n <= image.len() {
+        let r = &image[at..at + n];
         let word = |o: usize| u32::from_le_bytes(r[o..o + 4].try_into().expect("4 bytes"));
         let entry = u64::from_le_bytes(r[..8].try_into().expect("8 bytes"));
-        if (1..=abi::VERSION).contains(&word(8)) && word(20) == 0 && entry < imem.len() as u64 {
+        if (1..=abi::VERSION).contains(&word(8)) && word(20) == 0 && inside.contains(&entry) {
             if let (Some(name), Some(t)) = (padded(&r[24..56]), padded(&r[56..72])) {
                 out.push(Record {
-                    at: at as u64,
+                    at: base + at as u64,
                     entry,
                     abi_version: word(8),
                     args_bytes: word(12),
@@ -379,7 +387,7 @@ impl RvProgram {
             Some(e) => e,
             None => {
                 let t = abi::node_type(&node.path);
-                let found = loaded_records(&mut core.mem.borrow_mut(), t);
+                let found = loaded_records(&mut core.mem.borrow_mut(), t, None);
                 match found.as_slice() {
                     [r] if r.abi_version != abi::VERSION => {
                         return fail(format!(
@@ -625,15 +633,31 @@ impl RvProgram {
     }
 }
 
-/// The records of node type `node` in the image loaded into `mem`: the
-/// bytes of the last image load or IMEM copy at offset 0
-/// (`CoreMem::image`), so that records left over from a larger image
-/// loaded before do not count. Without a recorded load (an IMEM written
-/// directly), the whole IMEM.
-fn loaded_records(mem: &mut CoreMem, node: &str) -> Vec<Record> {
-    let n = mem.image.as_ref().map_or(usize::MAX, |i| i.bytes as usize);
+/// The records of node type `node` in the images placed in `mem`
+/// (`CoreMem::images`), so that records left over from an image that a
+/// later one overwrote do not count; with `entry` (a spawn's), those of
+/// the image that holds the entry. Without a placed image (an IMEM
+/// written directly), the whole IMEM as one image at offset 0.
+pub fn loaded_records(mem: &mut CoreMem, node: &str, entry: Option<u64>) -> Vec<Record> {
+    let mut placed: Vec<(u64, u64)> = mem.images.iter().map(|i| (i.base, i.bytes)).collect();
+    if placed.is_empty() {
+        placed.push((0, u64::MAX));
+    }
+    if let Some(e) = entry {
+        placed.retain(|&(base, bytes)| base <= e && e - base < bytes);
+    }
     let imem = mem.imem();
-    find_record(&imem[..n.min(imem.len())], node)
+    let mut out = Vec::new();
+    for (base, bytes) in placed {
+        let start = (base as usize).min(imem.len());
+        let end = base.saturating_add(bytes).min(imem.len() as u64) as usize;
+        out.extend(
+            records_at(&imem[start..end], start as u64)
+                .into_iter()
+                .filter(|r| r.node == node),
+        );
+    }
+    out
 }
 
 /// The `args_bytes` of the program with `entry` for node `child`: from its
@@ -663,16 +687,18 @@ fn unreadable_args(args: u64, bytes: Option<u64>) -> String {
 }
 
 /// The name of the program that starts on `nu`: the record of the node's
-/// type in its loaded image, and with `entry` (a spawn's) the record with
-/// that entry; "rv" when there is not exactly one. Read when the program
-/// starts: the IMEM holds the image only after its copy.
+/// type in its placed images, and with `entry` (a spawn's) the record with
+/// that entry in the image that holds it; "rv" when there is not exactly
+/// one. Read when the program starts: the IMEM holds the image only after
+/// its copy.
 fn record_name(abi: &Abi, nu: NeutrinoId, entry: Option<u64>) -> impl FnOnce() -> &'static str {
     let (core, path) = (abi.node(nu).core.clone(), abi.node(nu).path.clone());
     move || {
-        let found: Vec<Record> = loaded_records(&mut core.mem.borrow_mut(), abi::node_type(&path))
-            .into_iter()
-            .filter(|r| entry.is_none_or(|e| r.entry == e))
-            .collect();
+        let found: Vec<Record> =
+            loaded_records(&mut core.mem.borrow_mut(), abi::node_type(&path), entry)
+                .into_iter()
+                .filter(|r| entry.is_none_or(|e| r.entry == e))
+                .collect();
         match found.as_slice() {
             [r] => intern(&r.name),
             _ => "rv",

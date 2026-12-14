@@ -1,5 +1,6 @@
 //! The raw trace 1.10 of RV programs (trace-raw.md): the `pc` of each
-//! task, the `image` of each program, the manifest's `images`, and the
+//! task, the `image` of each program, the manifest's `images` (with
+//! `base`, 1.12), and the
 //! instruction DMAs and data scratch ports in the manifest.
 
 use std::path::{Path, PathBuf};
@@ -116,6 +117,8 @@ fn the_three_level_dump() {
         );
         assert_eq!(img["file"].is_string(), file);
         assert_eq!(img["imem"].is_string(), file);
+        // Every image of this binary is linked at IMEM offset 0 (1.12).
+        assert_eq!(img["base"].as_u64(), Some(0));
     }
     let progs = |i: usize| -> Vec<&str> {
         let mut v: Vec<&str> = images[i]["programs"]

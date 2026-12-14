@@ -3413,14 +3413,13 @@ impl Sim {
         let data = self.nus[nu.0 as usize].core.mem.borrow_mut().imem()[s..s + b].to_vec();
         let mut mem = self.nus[child.0 as usize].core.mem.borrow_mut();
         mem.imem()[o..o + b].copy_from_slice(&data);
-        // A copy to offset 0 places the child's image.
-        if offset == 0 {
-            mem.image = Some(crate::program::ImemImage {
-                bytes,
-                file: None,
-                node: None,
-            });
-        }
+        // A copy places an image in the child's IMEM, at its offset.
+        mem.place(crate::program::ImemImage {
+            base: offset,
+            bytes,
+            file: None,
+            node: None,
+        });
         drop(mem);
         self.complete_after_charge(nu, t);
     }

@@ -17,7 +17,9 @@ pub use decode::{
     decode, Decoded, DescField, FieldKind, ARGS_BYTES, DESC_FIELDS, OP_DMA, OP_IMEM_COPY, OP_JOIN,
     OP_MATMUL, OP_SPAWN, OP_VECTOR, PE_IMEM,
 };
-pub use program::{find_record, launch, records, Record, RvProgram, DEFAULT_LIMIT};
+pub use program::{
+    find_record, launch, loaded_records, records, records_at, Record, RvProgram, DEFAULT_LIMIT,
+};
 
 use nu_model::{NeutrinoId, Range};
 use sim_core::{abi, Built, PeId};

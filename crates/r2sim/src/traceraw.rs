@@ -9,7 +9,9 @@
 //! destination range in granules; all ones for a plain range), up to 1.11
 //! (`call_path` in place of the task record's `pad`: an index into the
 //! manifest's `call_paths`, the call paths of the RV tasks), 1.12 (each
-//! image of the manifest has `base`, its IMEM offset; 0 here) and 1.13:
+//! image of the manifest has `base`, its IMEM offset: an IMEM holds the
+//! images that loads and IMEM copies placed, and a program's image is the
+//! one that holds its record) and 1.13:
 //!
 //! * `descs.bin` (56 B): the argument area of each task of an RV program,
 //!   its first 48 bytes, by gid; the manifest's `descriptor_abi` and
@@ -681,8 +683,12 @@ pub struct RawTracer {
     /// The scalar cores of the nodes (the images in their IMEMs) and the
     /// instruction DMA PE of each node (1.10).
     cores: Vec<sim_core::Core>,
+    /// The node type of each node (`root`, `gpc`, `sm`): the program
+    /// records of its type name its programs.
+    node_types: Vec<String>,
     idma_pe: Vec<Option<u16>>,
-    /// The manifest's `images` (1.10), with their SHA-256.
+    /// The manifest's `images` (1.10; `base` 1.12), each with its key: its
+    /// SHA-256 and base.
     images: Vec<(String, Value)>,
     /// The manifest's `call_paths` (1.11), in order of first use, and the
     /// index of each.
@@ -926,6 +932,12 @@ impl RawTracer {
             programs: IdMap::default(),
             cores: (0..topo.len())
                 .map(|i| b.sim.core(NeutrinoId(i as u32)))
+                .collect(),
+            node_types: (0..topo.len())
+                .map(|i| {
+                    let path = topo.path_name(NeutrinoId(i as u32));
+                    sim_core::abi::node_type(&path).to_string()
+                })
                 .collect(),
             idma_pe: idma_pes(&b.sim),
             images: Vec::new(),
@@ -1239,18 +1251,17 @@ impl RawTracer {
 
     /// The argument struct of the program that RV spawn `entry`, `args`
     /// starts on `nu`: `args_bytes` (from the record of the started
-    /// program: a record in the IMEM of `nu`, of the node's type, with that
-    /// entry) at `args`, read from the data scratch that holds them. The
-    /// whole IMEM is searched, since an image can be placed at an offset
-    /// other than 0. `None` without such a record, when such records give
-    /// different sizes (a stale record of an earlier image), or without
+    /// program: the record of the node's type, with that entry, in the
+    /// image placed in the IMEM of `nu` that holds the entry) at `args`,
+    /// read from the data scratch that holds them. `None` without such a
+    /// record, when several such records give different sizes, or without
     /// that scratch.
     fn start_args(&self, nu: NeutrinoId, entry: u64, args: u64) -> Option<Vec<u8>> {
         let path = self.topo.path_name(nu);
         let n = {
             let mut mem = self.cores[nu.0 as usize].mem.borrow_mut();
             let node = sim_core::abi::node_type(&path);
-            let sizes: Vec<u32> = nu_rv::find_record(mem.imem(), node)
+            let sizes: Vec<u32> = nu_rv::loaded_records(&mut mem, node, Some(entry))
                 .into_iter()
                 .filter(|r| r.entry == entry)
                 .map(|r| r.args_bytes)
@@ -1316,25 +1327,42 @@ impl RawTracer {
         Some(i)
     }
 
-    /// The index in the manifest's `images` of the image at offset 0 of the
-    /// IMEM of `nu` (1.10); `None` without one. A new image (by SHA-256)
-    /// joins the list.
-    fn image_of(&mut self, nu: NeutrinoId) -> Option<u32> {
+    /// The index in the manifest's `images` of the image that holds the
+    /// program `name` starting on `nu` (1.12): the placed image of its
+    /// IMEM with a program record of that name for the node's type (the
+    /// lowest base if several hold one), else the image at offset 0 (an
+    /// unnamed program, "rv"); `None` without one. A new image (by SHA-256
+    /// and base) joins the list.
+    fn image_of(&mut self, nu: NeutrinoId, name: &str) -> Option<u32> {
+        let ty = &self.node_types[nu.0 as usize];
         let mut mem = self.cores[nu.0 as usize].mem.borrow_mut();
-        let img = mem.image.clone()?;
-        let bytes = mem.imem()[..img.bytes as usize].to_vec();
+        let placed = mem.images.clone();
+        let holds = |mem: &mut sim_core::CoreMem, img: &sim_core::ImemImage| {
+            let bytes = &mem.imem()[img.base as usize..(img.base + img.bytes) as usize];
+            nu_rv::records_at(bytes, img.base)
+                .iter()
+                .any(|r| r.name == name && r.node == *ty)
+        };
+        let img = match placed.iter().find(|i| holds(&mut mem, i)) {
+            Some(i) => i.clone(),
+            None => mem.image_at(0)?.clone(),
+        };
+        let bytes = mem.imem()[img.base as usize..(img.base + img.bytes) as usize].to_vec();
         drop(mem);
         let sha = crate::sha256::hex(&bytes);
-        if let Some(i) = self.images.iter().position(|(s, _)| *s == sha) {
+        let key = format!("{sha}@{:#x}", img.base);
+        if let Some(i) = self.images.iter().position(|(k, _)| *k == key) {
             return Some(i as u32);
         }
-        let names: Vec<String> = nu_rv::records(&bytes).into_iter().map(|r| r.name).collect();
-        // The image at offset 0 of the IMEM: `base` 0 (1.12).
+        let names: Vec<String> = nu_rv::records_at(&bytes, img.base)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
         let row = json!({
-            "file": img.file, "imem": img.node, "base": 0, "bytes": img.bytes, "sha256": sha,
-            "programs": names,
+            "file": img.file, "imem": img.node, "base": img.base, "bytes": img.bytes,
+            "sha256": sha, "programs": names,
         });
-        self.images.push((sha, row));
+        self.images.push((key, row));
         Some(self.images.len() as u32 - 1)
     }
 
@@ -1963,7 +1991,7 @@ impl Tracer for RawTracer {
     fn program_start(&mut self, nu: NeutrinoId, name: &'static str, spawn: Option<u64>, t: Cycle) {
         self.last_time = self.last_time.max(t);
         let id = self.string(name);
-        let image = self.image_of(nu);
+        let image = self.image_of(nu, name);
         self.programs.insert(nu.0, (id, spawn, t, image));
         // The argument struct of an RV spawn's program (1.13, kind 1).
         if let Some((entry, args)) = spawn.and_then(|g| self.spawns.remove(&g)) {
