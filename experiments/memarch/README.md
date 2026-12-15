@@ -1,42 +1,41 @@
 memarch
 ====================================
 
-memarch finds the cheapest SM memory (SRAM macros, ports and logic) that keeps Atlas at >= 95% utilization while Muon runs beside it.
+memarch finds the cheapest SM memory (SRAM macros, ports and wiring) that keeps Atlas at >= 95% utilization on ML kernels while Muon works beside it, simulating every macro cycle by cycle in r2sim.
 
-**Options.** B: operands in smem, partial sums in a 2-tile accumulator beside Atlas (`archs.B_ACC`). C: the same with the accumulator as a TMEM that Muon can also read. A (TMEM-fed) is in the code but no longer swept.
+**Designs.** Atlas is an inner-product 32x32 PE array with 128 x 128 output tiles; operands live in smem, partial sums in an accumulator beside Atlas. B: Muon cannot reach the accumulator (an epilogue first copies the fp32 tile to smem). C: the accumulator is a TMEM Muon reads directly. Formats: `bf16`, `fp8`, `fp4` (mxfp4), `fp8xfp4`, `bf16xfp4` (A x B).
 
-| B: accumulator beside Atlas | C: accumulator in TMEM |
-|---|---|
-| ![B](docs/memarch_B.svg) | ![C](docs/memarch_C.svg) |
+| Kernel | Atlas | Muon | `sweep.py` |
+|---|---|---|---|
+| GEMM | 1024³, 64x4096x4096, 256x256x8192 | none | (default) |
+| GELU, requant | the GEMMs | elementwise / row-wise mx per tile, output to HBM | `--epi gelu`, `--epi requant` |
+| transpose | the GEMMs | C^T into smem, 8x8 blocks transposed in its lanes | `--epi transpose --epi-dst smem --tblk 8` |
+| proj + QK^T | K = X W, then S = Q K^T | requantizes and transposes K into smem | `--workloads projqk --tblk 8 --cluster-bus 128` |
+| MoE gather | none | row gathers and scatters in smem | `results.py gather` |
 
-*GEMM baseline (bf16 shown; fp8, fp4 and fp8/bf16 x fp4 fit the same macros): port widths in B/cycle.*
-
-| Workload \ A x B | bf16 | fp8 | fp4 (mxfp4) | fp8 x fp4, bf16 x fp4 |
-|---|---|---|---|---|
-| GEMMs: 1024³, 64x4096x4096, 256x256x8192 | yes | yes | yes | yes |
-| Attention + softmax, GEMM + Muon transpose / gathers | yes | yes | no | no |
-
-*Workloads each sweep can run; a design passes at >= 95% on all of them.*
+*Each design point passes when Atlas reaches >= 95% on every workload of the kernel.*
 
 **Features**
-- Compiler macros: area, energy and leakage from the fitted memory-compiler catalogue (`area.py`), depth from capacity, column count from bandwidth.
-- Inner-product Atlas: B tile held in the PEs, A rows stream, a partial C row leaves every pass (`archs.FLOW`).
-- Mixed element widths: A and B types set separately (`archs.operand_types`); a mixed matmul runs at the slower operand's rate.
-- Output path: finished tiles stay in the accumulator and drain to HBM over a finite cluster bus (`SimPoint.cluster_bus`); DMA to smem and HBM is ideal.
-- smem conflicts and ports: every requester placed on macros each cycle (`smemconf.py`); bit-sliced wire grids for every port (`area.Xbar`).
+- Per-macro SRAM timing: a memory's `macros` key in r2sim (`crates/sim-core/src/sim/macros.rs`) splits it into banks x subbanks of 1R1W macros with an optional XOR swizzle; Atlas has priority, Muon lanes conflict.
+- Muon lane patterns: the `opaque_lanes` task (`crates/sim-core/kernels.yaml`) sets the lane pitch, the lane word and random gathers / scatters of words or rows.
+- Compiler macros: area, energy and leakage per macro from the fitted memory-compiler catalogue (`area.py`, `fit_catalogue.py`); capacity sets the depth, bandwidth the column count.
+- Energy: SRAM and port-wire pJ per MAC from each kernel's traffic and the simulated utilization (`energy.py`).
+- One kernel image: `kernels/gemm` runs every kernel above by mode, with double-buffered DMA, accumulator slots and Muon tasks.
 
 **Files**
 
 | File | What it does |
 |---|---|
-| `archs.py` | Design knobs, capacities, bandwidth demands, the simulator config of a design (`GEMM_ONLY` picks the GEMM study) |
-| `sweep.py` | Enumerates, prunes and simulates designs; writes `out/*.jsonl` |
-| `analyze.py`, `energy.py`, `gemm_study.py` | Tables and Pareto plots (`figs/`, not tracked) |
-| `kernels/gemm/` | The GEMM alone (`src/main.rs`): DMA ping-pong, inner-product passes, accumulator drain; same cycles as the full kernel |
-| `kernels/memarch/` | The kernel the sweep runs (GEMM, attention, Muon modes) and its host runner; build it as an r2-toolchain example, point `MEMARCH_KERNEL` at the build |
+| `archs.py` | Design knobs, capacities, macros, area, traffic, the simulator config and kernel parameters of a design |
+| `sweep.py` | Enumerates B and C, prunes by buildability and analytic bound, simulates the rest: `out/*.jsonl` |
+| `results.py` | Tables of a sweep, the utilization and energy frontiers, the final chips, the gather study: `results/*.json` |
+| `kernels/gemm/` | The kernel (`src/main.rs`) and its runner (`host/run.py`) |
+| `simconfig.py`, `runner.py` | r2sim configuration of a design point, and one run |
 
 ```shell
-cd experiments/memarch
-python3 sweep.py --options BC --dtypes bf16 fp8 fp4 fp8xfp4 bf16xfp4 --workloads square skinny kheavy --out out/gemm.jsonl
-python3 gemm_study.py out/gemm.jsonl
+cargo build --release -p r2sim                     # from the repository root
+cd experiments/memarch/kernels/gemm && r2-build --config ../../configs/base/device.yaml && cd ../..
+python3 sweep.py --options C --epi gelu --out out/hbm128_gelu_C.jsonl
+python3 results.py table out/hbm128_gelu_C.jsonl
+python3 results.py final
 ```

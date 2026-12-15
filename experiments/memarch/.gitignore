@@ -1,3 +1,2 @@
-# Generated figures (analyze.py, energy.py, gemm_study.py); not tracked.
-figs/*.png
-figs/*.svg
+# Generated figures; not tracked.
+figs/

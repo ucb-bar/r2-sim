@@ -1,0 +1,114 @@
+{
+ "8x32B": {
+  "word 4 B": {
+   "contig": 106.3,
+   "gather 0": 20.5,
+   "gather 64": 93.6,
+   "gather 256": 106.3,
+   "gather 1024": 106.3,
+   "gather 4096": 106.3,
+   "scatter 0": 20.5,
+   "scatter 64": 94.6,
+   "scatter 256": 106.4,
+   "scatter 1024": 106.4,
+   "scatter 4096": 106.4
+  },
+  "word 16 B": {
+   "contig": 106.4,
+   "gather 0": 58.2,
+   "gather 64": 84.3,
+   "gather 256": 106.4,
+   "gather 1024": 106.4,
+   "gather 4096": 106.4,
+   "scatter 0": 58.2,
+   "scatter 64": 84.3,
+   "scatter 256": 106.4,
+   "scatter 1024": 106.4,
+   "scatter 4096": 106.4
+  }
+ },
+ "16x16B": {
+  "word 4 B": {
+   "contig": 106.3,
+   "gather 0": 30.0,
+   "gather 64": 93.7,
+   "gather 256": 106.3,
+   "gather 1024": 106.3,
+   "gather 4096": 106.3,
+   "scatter 0": 30.0,
+   "scatter 64": 94.6,
+   "scatter 256": 106.4,
+   "scatter 1024": 106.4,
+   "scatter 4096": 106.4
+  },
+  "word 16 B": {
+   "contig": 106.4,
+   "gather 0": 71.4,
+   "gather 64": 84.3,
+   "gather 256": 106.4,
+   "gather 1024": 106.4,
+   "gather 4096": 106.4,
+   "scatter 0": 71.4,
+   "scatter 64": 84.3,
+   "scatter 256": 106.4,
+   "scatter 1024": 106.4,
+   "scatter 4096": 106.4
+  }
+ },
+ "32x8B": {
+  "word 4 B": {
+   "contig": 106.3,
+   "gather 0": 40.3,
+   "gather 64": 93.8,
+   "gather 256": 106.3,
+   "gather 1024": 106.3,
+   "gather 4096": 106.3,
+   "scatter 0": 40.4,
+   "scatter 64": 94.6,
+   "scatter 256": 106.4,
+   "scatter 1024": 106.4,
+   "scatter 4096": 106.4
+  },
+  "word 16 B": {
+   "contig": 106.4,
+   "gather 0": 71.4,
+   "gather 64": 84.3,
+   "gather 256": 106.4,
+   "gather 1024": 106.4,
+   "gather 4096": 106.4,
+   "scatter 0": 71.4,
+   "scatter 64": 84.3,
+   "scatter 256": 106.4,
+   "scatter 1024": 106.4,
+   "scatter 4096": 106.4
+  }
+ },
+ "64x4B": {
+  "word 4 B": {
+   "contig": 106.3,
+   "gather 0": 50.6,
+   "gather 64": 94.5,
+   "gather 256": 106.3,
+   "gather 1024": 106.3,
+   "gather 4096": 106.3,
+   "scatter 0": 50.7,
+   "scatter 64": 94.6,
+   "scatter 256": 106.4,
+   "scatter 1024": 106.4,
+   "scatter 4096": 106.4
+  },
+  "word 16 B": {
+   "contig": 106.4,
+   "gather 0": 71.4,
+   "gather 64": 84.3,
+   "gather 256": 106.4,
+   "gather 1024": 106.4,
+   "gather 4096": 106.4,
+   "scatter 0": 71.4,
+   "scatter 64": 84.3,
+   "scatter 256": 106.4,
+   "scatter 1024": 106.4,
+   "scatter 4096": 106.4
+  }
+ }
+}

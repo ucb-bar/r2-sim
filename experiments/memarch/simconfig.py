@@ -1,21 +1,23 @@
-"""r2-sim configurations of the memarch experiment: one SM under a root.
+"""r2sim configurations of the memarch experiment: one SM under a root.
 
 The address layout and the PE list are fixed (one kernel build serves every
 point); a design point changes only rates and sizes that do not move an
 address. `write(point, dir)` writes `device.yaml` and `sm.yaml` there.
 
 Layout of the SM (offsets in its own space):
-  smem  0x0000000 .. 0x0100000   (1 MiB range; the design's capacity is checked
-                                  analytically, the range is only an address space)
-  tmem  0x1000000 .. 0x1100000   (1 MiB range, same)
+  smem  0x0000000 .. 0x0100000   (1 MiB range; the design's capacity sizes its
+                                  macros in archs.py, the range is only an address space)
+  tmem  0x1000000 .. 0x1100000   (the accumulator; 1 MiB range, same)
   hbm   0x10000000 .. 0x50000000 (ideal: no latency, 1 MiB/cycle)
 
 Buses: lbus holds smem, hbm, Atlas, DMA; tbus holds tmem (Atlas masters
 it). The DMA reaches tmem over the cluster bus clbus, linked to tbus at
 cluster_bus B/cycle: DMA <-> smem and HBM is ideal, tmem <-> DMA (finished
-tiles to HBM, Atlas outputs to smem) is not. Each Muon core w masters two
-buses of its own: ms<w>, linked to lbus (its crossbar port into smem: lanes x 4 B x pattern efficiency), and
-mt<w>, linked to tbus (its fixed lane partition of tmem).
+tiles to HBM, B's staging copies to smem) is not. Each Muon core w masters
+two buses of its own: ms<w>, linked to lbus (its crossbar port into smem),
+and mt<w>, linked to tbus (its lane partition of tmem). With `smem_macros`
+and `tmem_macros` the memories are SRAM macro arrays timed macro by macro
+(r2sim `macros`): bank conflicts, not the flow rates, limit them.
 """
 
 from __future__ import annotations
@@ -54,11 +56,10 @@ NEUTRINO = ("{scoreboard: 1024, pending: 1024, execution: 1024, versions: 4096, 
 class SimPoint:
     """The rates of one design point (bytes per cycle unless noted)."""
 
-    # Atlas: MACs per cycle (bf16; fp8 the same MAC rate) and its smem read
-    # port (None: no limit but the memory ports).
-    macs: int = 1024
+    # Atlas: MACs per cycle and its smem read port (None: no limit but the
+    # memory ports).
+    macs: int = 2048
     atlas_port: int | None = None
-    acc_buffer: int = 8192          # in-array accumulator (2 x 32x32 fp32)
     # smem: aggregate read and write (1R1W macros: separate channels).
     smem_rd: int = 256
     smem_wr: int = 256
@@ -66,8 +67,7 @@ class SimPoint:
     tmem_rd: int = 0
     tmem_wr: int = 0
     # Muon: cores, lane-ops per cycle per core, crossbar port per core into
-    # smem (already scaled by the access pattern's efficiency), tmem
-    # partition port per core.
+    # smem, tmem partition port per core.
     muons: int = 2
     muon_ops: int = 128
     muon_smem: dict = field(default_factory=lambda: {0: 64, 1: 64})
@@ -76,14 +76,31 @@ class SimPoint:
     # DMA: in flight and beat (wide: the memory write port limits it).
     dma_inflight: int = 8
     dma_beat: int = 4096
-    # Cluster bus: B/cycle between tmem (accumulator) and the DMA.
+    # Cluster bus: B/cycle between tmem (accumulator) and the DMA, and its
+    # hop latency (cycles).
     cluster_bus: int = 64
+    cluster_hop: int = 5
+    # SRAM macro arrays (r2sim `macros`, per-macro per-cycle ports): None,
+    # or {banks, subbanks, width_bytes, bank_bytes, swizzle: [[lo, hi]]}.
+    smem_macros: dict | None = None
+    tmem_macros: dict | None = None
+    muon_lanes: int = 16
 
 
 def _rate(x: float) -> str:
     """A rate for the YAML: an integer, or a decimal (the loader reads both)."""
     x = max(float(x), 1e-3)
     return str(int(x)) if x == int(x) else f"{x:.4f}"
+
+
+def _macros(m: dict | None) -> str:
+    """The `macros` key of a memory line ("" for none)."""
+    if not m:
+        return ""
+    sw = ", ".join(f"[{lo:#x}, {hi:#x}]" for lo, hi in m.get("swizzle", []))
+    bb = f", bank_bytes: {m['bank_bytes']:#x}" if m.get("bank_bytes") else ""
+    return (f", macros: {{banks: {m.get('banks', 1)}, subbanks: {m['subbanks']}, width_bytes: {m['width_bytes']}"
+            f"{bb}, swizzle: [{sw}]}}")
 
 
 def sm_yaml(p: SimPoint) -> str:
@@ -97,7 +114,7 @@ def sm_yaml(p: SimPoint) -> str:
         "  - {name: lbus, topology: xbar}",
         "  - {name: tbus, topology: xbar}",
         "  - {name: clbus, topology: xbar}",
-        f"  - {{name: cl_tmem, topology: link, from: $this.clbus, to: $this.tbus, bw_bytes: {_rate(p.cluster_bus)}, wr_bytes: {_rate(p.cluster_bus)}, beat_bytes: 4}}",
+        f"  - {{name: cl_tmem, topology: link, from: $this.clbus, to: $this.tbus, bw_bytes: {_rate(p.cluster_bus)}, wr_bytes: {_rate(p.cluster_bus)}, beat_bytes: 4, latency: {p.cluster_hop}}}",
         "  - {name: smsbus_to_sbus, topology: link, from: $this.smsbus, to: $parent.sbus, bw_bytes: 128, wr_bytes: 128, latency: 10}",
         "  - {name: smcbus_to_cbus, topology: link, from: $this.smcbus, to: $parent.cbus, bw_bytes: 8, beat_bytes: 8, latency: 10, control: true}",
     ]
@@ -111,8 +128,8 @@ def sm_yaml(p: SimPoint) -> str:
         ]
     lines += [
         "memory:",
-        f"  - {{name: smem, type: scratch, addr: [[0x0, 0x100000]], bw_bytes: {_rate(p.smem_rd)}, wr_bytes: {_rate(p.smem_wr)}, beat_bytes: 4, latency: 2, slave: [$this.lbus, $this.smsbus]}}",
-        f"  - {{name: tmem, type: tmem, rules: free, addr: [[0x1000000, 0x1100000]], bw_bytes: {_rate(tmem_rd)}, wr_bytes: {_rate(tmem_wr)}, beat_bytes: 4, latency: 2, slave: [$this.tbus]}}",
+        f"  - {{name: smem, type: scratch, addr: [[0x0, 0x100000]], bw_bytes: {_rate(p.smem_rd)}, wr_bytes: {_rate(p.smem_wr)}, beat_bytes: 4, latency: 2, slave: [$this.lbus, $this.smsbus]{_macros(p.smem_macros)}}}",
+        f"  - {{name: tmem, type: tmem, rules: free, addr: [[0x1000000, 0x1100000]], bw_bytes: {_rate(tmem_rd)}, wr_bytes: {_rate(tmem_wr)}, beat_bytes: 4, latency: 2, slave: [$this.tbus]{_macros(p.tmem_macros)}}}",
         "  - {name: hbm, type: dram, addr: [[0x10000000, 0x50000000]], bw_bytes: 1048576, latency: 0, slave: $this.lbus}",
         "  - {name: sync, type: sync, addr: [[0x1F0000000, 0x1F1000000]]}",
         "compute:",
@@ -120,16 +137,20 @@ def sm_yaml(p: SimPoint) -> str:
     port = f", port_bytes: {_rate(p.atlas_port)}" if p.atlas_port else ""
     lines.append(
         f"  - {{name: atlas, type: tensor, rate: {{bf16: {p.macs}, fp8: {p.macs}, mxfp4: {p.macs}}}, tile: [128, 128], "
-        f"quantize: none, operand_reuse: none, acc_buffer: {p.acc_buffer}, beat_bytes: 4096{port}, inflight: 2, "
+        f"quantize: none, operand_reuse: none, acc_buffer: 0, beat_bytes: 4096{port}, inflight: 2, "
         "master: [$this.lbus, $this.tbus]}"
     )
     for w in range(p.muons):
         lines.append(
             f"  - {{name: muon{w}, type: vector, rate: {{lane_op: {p.muon_ops}}}, overhead: {p.muon_overhead}, "
-            f"beat_bytes: 4, master: [$this.ms{w}, $this.mt{w}]}}"
+            f"beat_bytes: 4, lanes: {p.muon_lanes}, master: [$this.ms{w}, $this.mt{w}]}}"
         )
     lines += [
         f"  - {{name: dma, type: dma, latency: 0, inflight: {p.dma_inflight}, beat_bytes: {p.dma_beat}, master: [$this.lbus, $this.clbus]}}",
+        # A second DMA channel for the output path (accumulator -> smem / HBM,
+        # epilogue output -> HBM), so its transfers, which wait on Atlas and
+        # Muon, never queue in front of the operand prefetch.
+        f"  - {{name: dma1, type: dma, latency: 0, inflight: {p.dma_inflight}, beat_bytes: {p.dma_beat}, master: [$this.lbus, $this.clbus]}}",
         f"neutrino: {NEUTRINO[:-1]}, c_invoke: 8, master: [$this.smcbus, $this.lbus, $this.smsbus]}}",
     ]
     return "\n".join(lines) + "\n"

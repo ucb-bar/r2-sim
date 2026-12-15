@@ -193,12 +193,12 @@ class Catalogue:
 
 
 CATALOGUE = Catalogue()
-MIN_W, MAX_W = CATALOGUE.cols[0], CATALOGUE.slice_bits  # bank widths this model builds
+MIN_W = CATALOGUE.cols[0]   # narrowest bank; a bank wider than slice_bits is that many macros side by side
 
 
 def bank(width_bits: int, words: int) -> Array | None:
     """The cheapest array for a bank, or None if no macro shape fits."""
-    if not MIN_W <= width_bits <= MAX_W:
+    if width_bits < MIN_W:
         return None
     try:
         return CATALOGUE.build(width_bits, words)

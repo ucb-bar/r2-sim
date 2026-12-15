@@ -1,0 +1,496 @@
+{
+ "C": {
+  "design": {
+   "banks": 1,
+   "subbanks": 8,
+   "width": 256,
+   "atlas_port": 256,
+   "n_acc": 48,
+   "tmem_cols": 2,
+   "tmem_w": 1024,
+   "swizzle": true
+  },
+  "smem_kib": 192.0,
+  "acc_kib": 192.0,
+  "area": 528.4,
+  "macros": 48,
+  "inventory": {
+   "smem": "8 cols of 1x3 of 256x256 mux1",
+   "tmem": "2 cols of 4x3 of 256x256 mux1"
+  },
+  "kernels": {
+   "GEMM": {
+    "bf16": {
+     "util": {
+      "square": 100.0,
+      "skinny": 100.0,
+      "kheavy": 99.9
+     },
+     "min": 99.9,
+     "pj_mac": 0.0707
+    },
+    "fp8": {
+     "util": {
+      "square": 99.9,
+      "skinny": 99.9,
+      "kheavy": 99.8
+     },
+     "min": 99.8,
+     "pj_mac": 0.0351
+    },
+    "fp4": {
+     "util": {
+      "square": 99.8,
+      "skinny": 99.9,
+      "kheavy": 99.7
+     },
+     "min": 99.7,
+     "pj_mac": 0.0179
+    },
+    "fp8xfp4": {
+     "util": {
+      "square": 99.9,
+      "skinny": 100.0,
+      "kheavy": 99.9
+     },
+     "min": 99.9,
+     "pj_mac": 0.0324
+    },
+    "bf16xfp4": {
+     "util": {
+      "square": 100.0,
+      "skinny": 100.0,
+      "kheavy": 99.9
+     },
+     "min": 99.9,
+     "pj_mac": 0.0622
+    }
+   },
+   "GELU": {
+    "bf16": {
+     "util": {
+      "square": 99.8,
+      "skinny": 99.9,
+      "kheavy": 99.5
+     },
+     "min": 99.5,
+     "pj_mac": 0.0712
+    },
+    "fp8": {
+     "util": {
+      "square": 99.5,
+      "skinny": 99.7,
+      "kheavy": 99.1
+     },
+     "min": 99.1,
+     "pj_mac": 0.0356
+    },
+    "fp4": {
+     "util": {
+      "square": 99.1,
+      "skinny": 99.5,
+      "kheavy": 98.2
+     },
+     "min": 98.2,
+     "pj_mac": 0.0184
+    },
+    "fp8xfp4": {
+     "util": {
+      "square": 99.6,
+      "skinny": 99.8,
+      "kheavy": 99.1
+     },
+     "min": 99.1,
+     "pj_mac": 0.0329
+    },
+    "bf16xfp4": {
+     "util": {
+      "square": 99.8,
+      "skinny": 99.9,
+      "kheavy": 99.6
+     },
+     "min": 99.6,
+     "pj_mac": 0.0627
+    }
+   },
+   "requant": {
+    "bf16": {
+     "util": {
+      "square": 99.8,
+      "skinny": 99.9,
+      "kheavy": 99.7
+     },
+     "min": 99.7,
+     "pj_mac": 0.0712
+    },
+    "fp8": {
+     "util": {
+      "square": 99.7,
+      "skinny": 99.8,
+      "kheavy": 99.4
+     },
+     "min": 99.4,
+     "pj_mac": 0.0356
+    },
+    "fp4": {
+     "util": {
+      "square": 99.4,
+      "skinny": 99.6,
+      "kheavy": 98.7
+     },
+     "min": 98.7,
+     "pj_mac": 0.0184
+    },
+    "fp8xfp4": {
+     "util": {
+      "square": 99.7,
+      "skinny": 99.8,
+      "kheavy": 99.4
+     },
+     "min": 99.4,
+     "pj_mac": 0.0329
+    },
+    "bf16xfp4": {
+     "util": {
+      "square": 99.9,
+      "skinny": 99.9,
+      "kheavy": 99.7
+     },
+     "min": 99.7,
+     "pj_mac": 0.0627
+    }
+   },
+   "transpose": {
+    "bf16": {
+     "util": {
+      "square": 99.8,
+      "skinny": 99.9,
+      "kheavy": 99.6
+     },
+     "min": 99.6,
+     "pj_mac": 0.0715
+    },
+    "fp8": {
+     "util": {
+      "square": 99.6,
+      "skinny": 99.8,
+      "kheavy": 99.3
+     },
+     "min": 99.3,
+     "pj_mac": 0.0358
+    },
+    "fp4": {
+     "util": {
+      "square": 99.3,
+      "skinny": 99.6,
+      "kheavy": 98.6
+     },
+     "min": 98.6,
+     "pj_mac": 0.0186
+    },
+    "fp8xfp4": {
+     "util": {
+      "square": 99.7,
+      "skinny": 99.8,
+      "kheavy": 99.3
+     },
+     "min": 99.3,
+     "pj_mac": 0.0331
+    },
+    "bf16xfp4": {
+     "util": {
+      "square": 99.8,
+      "skinny": 99.9,
+      "kheavy": 99.7
+     },
+     "min": 99.7,
+     "pj_mac": 0.0629
+    }
+   },
+   "proj + QK^T": {
+    "bf16": {
+     "util": {
+      "projqk": 99.1
+     },
+     "min": 99.1,
+     "pj_mac": 0.0623
+    },
+    "fp8": {
+     "util": {
+      "projqk": 98.2
+     },
+     "min": 98.2,
+     "pj_mac": 0.029
+    },
+    "fp4": {
+     "util": {
+      "projqk": 95.8
+     },
+     "min": 95.8,
+     "pj_mac": 0.0172
+    },
+    "fp8xfp4": {
+     "util": {
+      "projqk": 98.0
+     },
+     "min": 98.0,
+     "pj_mac": 0.0273
+    },
+    "bf16xfp4": {
+     "util": {
+      "projqk": 99.0
+     },
+     "min": 99.0,
+     "pj_mac": 0.0571
+    }
+   }
+  }
+ },
+ "B": {
+  "design": {
+   "banks": 1,
+   "subbanks": 8,
+   "width": 256,
+   "atlas_port": 256,
+   "n_acc": 64,
+   "tmem_cols": 2,
+   "tmem_w": 1024,
+   "swizzle": true
+  },
+  "smem_kib": 320.0,
+  "acc_kib": 256.0,
+  "area": 742.9,
+  "macros": 72,
+  "inventory": {
+   "smem": "8 cols of 1x5 of 256x256 mux1",
+   "tmem": "2 cols of 16x1 of 1024x64 mux4"
+  },
+  "kernels": {
+   "GEMM": {
+    "bf16": {
+     "util": {
+      "square": 100.0,
+      "skinny": 100.0,
+      "kheavy": 99.9
+     },
+     "min": 99.9,
+     "pj_mac": 0.1113
+    },
+    "fp8": {
+     "util": {
+      "square": 99.9,
+      "skinny": 99.9,
+      "kheavy": 99.8
+     },
+     "min": 99.8,
+     "pj_mac": 0.0551
+    },
+    "fp4": {
+     "util": {
+      "square": 99.8,
+      "skinny": 99.9,
+      "kheavy": 99.7
+     },
+     "min": 99.7,
+     "pj_mac": 0.0276
+    },
+    "fp8xfp4": {
+     "util": {
+      "square": 99.9,
+      "skinny": 100.0,
+      "kheavy": 99.9
+     },
+     "min": 99.9,
+     "pj_mac": 0.0524
+    },
+    "bf16xfp4": {
+     "util": {
+      "square": 100.0,
+      "skinny": 100.0,
+      "kheavy": 99.9
+     },
+     "min": 99.9,
+     "pj_mac": 0.1027
+    }
+   },
+   "GELU": {
+    "bf16": {
+     "util": {
+      "square": 99.7,
+      "skinny": 99.8,
+      "kheavy": 99.3
+     },
+     "min": 99.3,
+     "pj_mac": 0.1133
+    },
+    "fp8": {
+     "util": {
+      "square": 99.3,
+      "skinny": 99.6,
+      "kheavy": 98.7
+     },
+     "min": 98.7,
+     "pj_mac": 0.0572
+    },
+    "fp4": {
+     "util": {
+      "square": 98.7,
+      "skinny": 99.3,
+      "kheavy": 97.4
+     },
+     "min": 97.4,
+     "pj_mac": 0.0296
+    },
+    "fp8xfp4": {
+     "util": {
+      "square": 99.4,
+      "skinny": 99.7,
+      "kheavy": 98.7
+     },
+     "min": 98.7,
+     "pj_mac": 0.0544
+    },
+    "bf16xfp4": {
+     "util": {
+      "square": 99.7,
+      "skinny": 99.8,
+      "kheavy": 99.4
+     },
+     "min": 99.4,
+     "pj_mac": 0.1048
+    }
+   },
+   "requant": {
+    "bf16": {
+     "util": {
+      "square": 99.7,
+      "skinny": 99.9,
+      "kheavy": 99.5
+     },
+     "min": 99.5,
+     "pj_mac": 0.1133
+    },
+    "fp8": {
+     "util": {
+      "square": 99.5,
+      "skinny": 99.7,
+      "kheavy": 99.0
+     },
+     "min": 99.0,
+     "pj_mac": 0.0572
+    },
+    "fp4": {
+     "util": {
+      "square": 99.0,
+      "skinny": 99.4,
+      "kheavy": 98.0
+     },
+     "min": 98.0,
+     "pj_mac": 0.0296
+    },
+    "fp8xfp4": {
+     "util": {
+      "square": 99.5,
+      "skinny": 99.7,
+      "kheavy": 99.0
+     },
+     "min": 99.0,
+     "pj_mac": 0.0544
+    },
+    "bf16xfp4": {
+     "util": {
+      "square": 99.8,
+      "skinny": 99.9,
+      "kheavy": 99.5
+     },
+     "min": 99.5,
+     "pj_mac": 0.1048
+    }
+   },
+   "transpose": {
+    "bf16": {
+     "util": {
+      "square": 99.8,
+      "skinny": 99.9,
+      "kheavy": 99.5
+     },
+     "min": 99.5,
+     "pj_mac": 0.1136
+    },
+    "fp8": {
+     "util": {
+      "square": 99.5,
+      "skinny": 99.7,
+      "kheavy": 99.0
+     },
+     "min": 99.0,
+     "pj_mac": 0.0574
+    },
+    "fp4": {
+     "util": {
+      "square": 99.0,
+      "skinny": 99.5,
+      "kheavy": 98.1
+     },
+     "min": 98.1,
+     "pj_mac": 0.0299
+    },
+    "fp8xfp4": {
+     "util": {
+      "square": 99.5,
+      "skinny": 99.7,
+      "kheavy": 99.1
+     },
+     "min": 99.1,
+     "pj_mac": 0.0547
+    },
+    "bf16xfp4": {
+     "util": {
+      "square": 99.8,
+      "skinny": 99.9,
+      "kheavy": 99.5
+     },
+     "min": 99.5,
+     "pj_mac": 0.105
+    }
+   },
+   "proj + QK^T": {
+    "bf16": {
+     "util": {
+      "projqk": 99.8
+     },
+     "min": 99.8,
+     "pj_mac": 0.0994
+    },
+    "fp8": {
+     "util": {
+      "projqk": 99.7
+     },
+     "min": 99.7,
+     "pj_mac": 0.0455
+    },
+    "fp4": {
+     "util": {
+      "projqk": 92.5
+     },
+     "min": 92.5,
+     "pj_mac": 0.0285
+    },
+    "fp8xfp4": {
+     "util": {
+      "projqk": 99.7
+     },
+     "min": 99.7,
+     "pj_mac": 0.0439
+    },
+    "bf16xfp4": {
+     "util": {
+      "projqk": 99.9
+     },
+     "min": 99.9,
+     "pj_mac": 0.0942
+    }
+   }
+  }
+ }
+}
