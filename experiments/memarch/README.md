@@ -20,7 +20,7 @@ memarch finds the cheapest SM memory (SRAM macros, ports and wiring) that keeps 
 - Muon lane patterns: the `opaque_lanes` task (`crates/sim-core/kernels.yaml`) sets the lane pitch, the lane word and random gathers / scatters of words or rows.
 - Compiler macros: area, energy and leakage per macro from the fitted memory-compiler catalogue (`area.py`, `fit_catalogue.py`); capacity sets the depth, bandwidth the column count.
 - Energy: SRAM and port-wire pJ per MAC from each kernel's traffic and the simulated utilization (`energy.py`).
-- One kernel image: `kernels/gemm` runs every kernel above by mode, with double-buffered DMA, accumulator slots and Muon tasks.
+- One kernel image: `kernels/` runs every kernel above by mode, with double-buffered DMA, accumulator slots and Muon tasks.
 
 **Files**
 
@@ -29,12 +29,12 @@ memarch finds the cheapest SM memory (SRAM macros, ports and wiring) that keeps 
 | `archs.py` | Design knobs, capacities, macros, area, traffic, the simulator config and kernel parameters of a design |
 | `sweep.py` | Enumerates B and C, prunes by buildability and analytic bound, simulates the rest: `out/*.jsonl` |
 | `results.py` | Tables of a sweep, the utilization and energy frontiers, the final chips, the gather study: `results/*.json` |
-| `kernels/gemm/` | The kernel (`src/main.rs`) and its runner (`host/run.py`) |
+| `kernels/` | The kernel (`src/main.rs`) and its runner (`host/run.py`) |
 | `simconfig.py`, `runner.py` | r2sim configuration of a design point, and one run |
 
 ```shell
 cargo build --release -p r2sim                     # from the repository root
-cd experiments/memarch/kernels/gemm && r2-build --config ../../configs/base/device.yaml && cd ../..
+cd experiments/memarch/kernels && r2-build --config ../configs/base/device.yaml && cd ..
 python3 sweep.py --options C --epi gelu --out out/hbm128_gelu_C.jsonl
 python3 results.py table out/hbm128_gelu_C.jsonl
 python3 results.py final

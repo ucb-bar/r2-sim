@@ -344,7 +344,7 @@ def sim_point(d: Design) -> simconfig.SimPoint:
 
 
 def kernel_point(d: Design, workload: str) -> dict:
-    """The kernel parameters (kernels/gemm/host/run.py Point) of a workload on a design."""
+    """The kernel parameters (kernels/host/run.py Point) of a workload on a design."""
     a_t, b_t = operand_types(d.dtype)
     if workload == "projqk":
         m, dd, k = PROJQK_SHAPE

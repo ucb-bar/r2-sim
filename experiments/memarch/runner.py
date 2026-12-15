@@ -1,4 +1,4 @@
-"""Run a kernel point (kernels/gemm/host/run.py Point fields) on a design
+"""Run a kernel point (kernels/host/run.py Point fields) on a design
 point (simconfig.SimPoint) with r2sim.
 
   MEMARCH_R2SIM   r2sim binary (default: ../../target/release/r2sim)
@@ -17,7 +17,7 @@ import simconfig
 HERE = Path(__file__).resolve().parent
 R2SIM = Path(os.environ.get("MEMARCH_R2SIM", HERE.parents[1] / "target" / "release" / "r2sim"))
 
-_spec = importlib.util.spec_from_file_location("gemm_run", HERE / "kernels" / "gemm" / "host" / "run.py")
+_spec = importlib.util.spec_from_file_location("gemm_run", HERE / "kernels" / "host" / "run.py")
 grun = importlib.util.module_from_spec(_spec)
 sys.modules["gemm_run"] = grun
 _spec.loader.exec_module(grun)

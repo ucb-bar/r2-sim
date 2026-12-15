@@ -1,12 +1,12 @@
 [package]
-name = "gemm"
+name = "kernels"
 version = "0.1.0"
 edition = "2021"
 publish = false
 
 [dependencies]
-nu-abi = { path = "../../../../../memarch-ws/r2-toolchain/nu-abi" }
-nu-soc = { path = "../../../../../memarch-ws/r2-toolchain/nu-soc" }
+nu-abi = { path = "../../../../memarch-ws/r2-toolchain/nu-abi" }
+nu-soc = { path = "../../../../memarch-ws/r2-toolchain/nu-soc" }
 
 [profile.release]
 opt-level = "s"
