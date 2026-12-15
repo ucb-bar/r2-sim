@@ -12,6 +12,7 @@
 
 pub mod cache;
 pub mod depcheck;
+pub mod macros;
 mod remote;
 
 use std::cell::{Cell, RefCell};
@@ -418,6 +419,9 @@ pub struct Sim {
     /// The read halves of a read miss, by (engine, channel block, slice
     /// block): the channel's read half with the slice's fill and read-out.
     miss_reads: HashMap<(PeId, usize, usize, u64, u64), Rc<crate::profile::Half>>,
+    /// SRAM macro arrays (an experiment; `macros` module).
+    macros: Vec<macros::MacroArray>,
+    macro_scratch: macros::Scratch,
     /// The hops of the transfer chunk being reserved (kept across chunks).
     hop_buf: Vec<PathHop>,
 
@@ -525,6 +529,8 @@ impl Sim {
             cache_of: Vec::new(),
             cache_wb: Vec::new(),
             miss_reads: HashMap::new(),
+            macros: Vec::new(),
+            macro_scratch: Default::default(),
             hop_buf: Vec::new(),
             hashes: Vec::new(),
             profiles,
@@ -1344,7 +1350,11 @@ impl Sim {
             return Ok(());
         };
         let nu = self.pes[pe.0 as usize].nu;
-        if self.memories.iter().any(|m| m.is_tmem() && m.owner == nu && m.free) {
+        if self
+            .memories
+            .iter()
+            .any(|m| m.is_tmem() && m.owner == nu && m.free)
+        {
             return Ok(());
         }
         match desc.args {
@@ -1433,6 +1443,11 @@ impl Sim {
             channels,
             capacity: size / line,
         }));
+    }
+
+    /// Makes a memory an array of SRAM macros (the `macros` module).
+    pub(crate) fn add_macros(&mut self, cfg: macros::MacroConfig) {
+        self.macros.push(macros::MacroArray::new(cfg));
     }
 
     /// Adds the address rewrite of fabric link `link` (Radiance 2 spec Section 3.3), whose
@@ -1795,6 +1810,7 @@ impl Sim {
         self.stats.resources = self.res.stats();
         self.stats.func_ops = self.func_seq;
         self.stats.caches = self.caches.iter().map(|c| c.stats()).collect();
+        self.stats.macros = self.macros.iter().map(|m| m.stats()).collect();
         let t = std::mem::take(&mut self.ticket_stats);
         self.stats.tickets = t.tickets;
         self.stats.ticket_rejects = t.rejects;
@@ -3469,6 +3485,7 @@ impl Sim {
                     memories: &self.memories,
                     topology: &self.topo,
                     acc,
+                    macros: !self.macros.is_empty(),
                 };
                 let mut prof = self.profiles.profile(&n.rec(t).desc, &node);
                 if !self.caches.is_empty() {
@@ -3724,7 +3741,8 @@ impl Sim {
         let (routes, rate) = (chunk.routes, chunk.rate);
         let demand = std::mem::take(&mut r.profile.chunks[i].demand);
         let transfer = r.profile.chunks[i].transfer.take();
-        let g = match transfer {
+        let access = std::mem::take(&mut r.profile.chunks[i].access);
+        let mut g = match transfer {
             None => self.reserve(&demand, earliest, Who::Task(gid)),
             Some(tc) => {
                 // The hops into a buffer kept across chunks.
@@ -3780,6 +3798,25 @@ impl Sim {
                 g
             }
         };
+        // SRAM macros: the chunk's accesses on the macros' ports.
+        if !access.is_empty() && !self.zero_time {
+            let who = match self.pes[pe.0 as usize].cfg.params {
+                crate::config::PeParams::Atlas { .. } => macros::Requester::Atlas,
+                crate::config::PeParams::Dma { .. } => macros::Requester::Dma,
+                crate::config::PeParams::Muon { .. } => macros::Requester::Muon,
+            };
+            g.end = macros::book(
+                &mut self.macros,
+                &access,
+                g.start,
+                g.end,
+                self.now,
+                who,
+                gid,
+                (who != macros::Requester::Dma).then_some(pe.0),
+                &mut self.macro_scratch,
+            );
+        }
         if let Some(tr) = self.tracer.as_mut() {
             tr.chunk_grant(&ChunkGrant {
                 gid,
@@ -3800,6 +3837,18 @@ impl Sim {
     }
 
     fn chunk_end(&mut self, pe: PeId, nu: NeutrinoId, t: TaskId) {
+        // SRAM macros: an Atlas access moved one of the task's accesses;
+        // the chunk ends that much later.
+        if !self.macros.is_empty() {
+            let p = &self.pes[pe.0 as usize];
+            let gid = p.running[running_pos(p, nu, t)].gid;
+            let debt = self.macro_scratch.take_debt(gid);
+            if debt > 0 {
+                self.queue
+                    .push(self.now + debt, Event::ChunkEnd { pe, nu, task: t });
+                return;
+            }
+        }
         let p = &mut self.pes[pe.0 as usize];
         let capped = p.cfg.max_outstanding != u32::MAX;
         let i = running_pos(p, nu, t);

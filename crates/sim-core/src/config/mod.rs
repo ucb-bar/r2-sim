@@ -307,6 +307,8 @@ pub enum PeParams {
         utilization: Ratio,
         /// Fixed cycles per task before its demand (launch, reduction tail).
         overhead: Cycle,
+        /// Lanes: the words of one access (`sim::macros`).
+        lanes: u64,
     },
 }
 

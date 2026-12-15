@@ -11,6 +11,7 @@ use nu_model::{Addr, AddressHash, Dep, NeutrinoId, Range, FULL_MASK};
 
 use crate::config::{MemBlock, PeConfig, PeParams};
 use crate::resource::{Demand, Dir, PathHop, ResourceId};
+use crate::sim::macros::{Part as AccessPart, Pattern};
 use crate::time::{Cycle, Ratio};
 use crate::topology::{AttachId, Topology};
 use crate::tracer::RouteUse;
@@ -503,6 +504,9 @@ pub struct Chunk {
     /// The fabric routes the chunk's bytes take, for a tracer (the
     /// unlimited links of a route have no demand).
     pub routes: [Option<RouteUse>; 2],
+    /// The access pattern of the chunk's bytes, for SRAM macro arrays
+    /// (`sim::macros`); empty when the configuration has none.
+    pub access: Vec<AccessPart>,
 }
 
 /// One half of a transfer's route between a memory block and a DMA
@@ -861,6 +865,9 @@ pub struct NodeConfig<'a> {
     pub topology: &'a Topology,
     /// Atlas accumulator memory decisions for this task.
     pub acc: AccFlags,
+    /// Some memory is an array of SRAM macros: chunks carry their access
+    /// patterns (`sim::macros`).
+    pub macros: bool,
 }
 
 /// What the Atlas accumulator memory does for one task: the C read
@@ -1030,6 +1037,7 @@ pub(crate) fn dma_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
                 .map(|(runs, (sb, db))| {
                     let (rh, wh) = (half_of(sb, true), half_of(db, false));
                     let n: u64 = runs.iter().map(|x| x.bytes).sum();
+                    let (s0, d0) = (runs[0].src, runs[0].dst);
                     let use_of = |p: Option<(AttachId, AttachId)>, dir| {
                         p.map(|(from, to)| RouteUse {
                             from,
@@ -1057,6 +1065,14 @@ pub(crate) fn dma_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
                         }),
                         rate: Ratio::new(*beat * clock.num, clock.den),
                         latency: *latency,
+                        access: if node.macros {
+                            vec![
+                                AccessPart::read(Pattern::Stream { base: s0, bytes: n }),
+                                AccessPart::write(Pattern::Stream { base: d0, bytes: n }),
+                            ]
+                        } else {
+                            Vec::new()
+                        },
                     }
                 })
                 .collect()
@@ -1106,6 +1122,14 @@ pub(crate) fn dma_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
             }),
             rate: Ratio::new(*beat * clock.num, clock.den),
             latency: *latency,
+            access: if node.macros {
+                vec![
+                    AccessPart::read(Pattern::Stream { base: sa, bytes: n }),
+                    AccessPart::write(Pattern::Stream { base: da, bytes: n }),
+                ]
+            } else {
+                Vec::new()
+            },
         });
     }
     // The pipeline fill: the request's trip to the block of the first
@@ -1307,11 +1331,7 @@ pub(crate) fn matmul_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
         tmem.is_some() && !keep && acc_buffer > 0 && acc_buffer < 2 * qm * qn * 4
     };
     // A and B read from a block that is not a tmem take the array's port.
-    let in_tmem = |at: Addr| {
-        node.memories
-            .iter()
-            .any(|m| m.is_tmem() && m.holds(at))
-    };
+    let in_tmem = |at: Addr| node.memories.iter().any(|m| m.is_tmem() && m.holds(at));
     let port_a = port.filter(|_| !in_tmem(a));
     let port_b = port.filter(|_| !in_tmem(b));
     let mut chunks = Vec::new();
@@ -1411,9 +1431,48 @@ pub(crate) fn matmul_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
             for d in demand.iter_mut().filter(|d| d.dir != Dir::Work) {
                 d.beat = beat;
             }
+            // SRAM macros: A row by row, B row by row (k rows of the
+            // tile's columns), C in and C out row by row, each spread over
+            // the chunk (a split operand's high half is left out).
+            let (mut reads, mut writes) = (Vec::new(), Vec::new());
+            if node.macros {
+                let rows = |base: u64, count: u64, bytes: u64, stride: u64| Pattern::Rows {
+                    base,
+                    count,
+                    bytes,
+                    stride,
+                };
+                if a_bytes > 0 {
+                    reads.push(AccessPart::read(rows(
+                        a.0 + in_dtype.bytes_for(mi * lda),
+                        tm,
+                        in_dtype.bytes_for(k),
+                        in_dtype.bytes_for(lda),
+                    )));
+                }
+                // B is the next pass's block, loaded into the shadow copy
+                // while this one computes: elastic.
+                reads.push(
+                    AccessPart::read(rows(
+                        b.0 + b_dtype.bytes_for(ni),
+                        k,
+                        b_dtype.bytes_for(tn),
+                        b_dtype.bytes_for(ldb),
+                    ))
+                    .elastic(),
+                );
+                let c_rows =
+                    |es: u64| rows(desc.dst.base + (mi * ldc + ni) * es, tm, tn * es, ldc * es);
+                if c_in > 0 {
+                    reads.push(AccessPart::read(c_rows(es_in)));
+                }
+                if c_out > 0 {
+                    writes.push(AccessPart::write(c_rows(es_out)));
+                }
+            }
             if tail {
                 // The compute and the reads, then the C write.
-                let (writes, rest): (Vec<Demand>, Vec<Demand>) =
+                let (writes_d, rest): (Vec<Demand>, Vec<Demand>) =
                     demand.into_iter().partition(|d| d.dir == Dir::Write);
                 chunks.push(Chunk {
                     demand: rest,
@@ -1421,16 +1480,19 @@ pub(crate) fn matmul_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
                     rate: Ratio::ONE,
                     latency: 0,
                     routes: [use_of(smem_route.0, read, Dir::Read), None],
+                    access: reads,
                 });
                 chunks.push(Chunk {
-                    demand: writes,
+                    demand: writes_d,
                     transfer: None,
                     rate: Ratio::ONE,
                     latency: 0,
                     routes: [None, use_of(smem_route.1, write, Dir::Write)],
+                    access: writes,
                 });
                 continue;
             }
+            reads.extend(writes);
             chunks.push(Chunk {
                 demand,
                 transfer: None,
@@ -1440,6 +1502,7 @@ pub(crate) fn matmul_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
                     use_of(smem_route.0, read, Dir::Read),
                     use_of(smem_route.1, write, Dir::Write),
                 ],
+                access: reads,
             });
         }
     }
@@ -1579,6 +1642,7 @@ pub(crate) fn vector_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
         utilization,
         overhead,
         beat,
+        lanes,
     } = node.pe.params
     else {
         panic!("vector opcode on PE {}", node.pe.name);
@@ -1655,6 +1719,33 @@ pub(crate) fn vector_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
     for d in demand.iter_mut().filter(|d| d.dir != Dir::Work) {
         d.beat = beat;
     }
+    // SRAM macros: each entry in warps of the Muon's lanes, words of its
+    // beat (or the entry's lane word), at the entry's pitch (contiguous
+    // without one).
+    let mut access = Vec::new();
+    if node.macros {
+        for (entries, pitch, words, spans, write) in [
+            (&traffic.reads, &traffic.read_pitch, &traffic.read_word, &traffic.read_span, false),
+            (&traffic.writes, &traffic.write_pitch, &traffic.write_word, &traffic.write_span, true),
+        ] {
+            for (i, &(base, bytes)) in entries.iter().enumerate() {
+                let word = words.get(i).copied().filter(|&w| w > 0).unwrap_or(beat);
+                let pattern = Pattern::Lanes {
+                    base,
+                    bytes,
+                    lanes,
+                    word,
+                    pitch: pitch.get(i).copied().unwrap_or(0).max(word),
+                    span: spans.get(i).copied().unwrap_or(0),
+                };
+                access.push(if write {
+                    AccessPart::write(pattern)
+                } else {
+                    AccessPart::read(pattern)
+                });
+            }
+        }
+    }
     Profile {
         chunks: vec![Chunk {
             demand,
@@ -1662,6 +1753,7 @@ pub(crate) fn vector_profile(desc: &Descriptor, node: &NodeConfig) -> Profile {
             rate: Ratio::ONE,
             latency: overhead + traffic.latency + latency,
             routes,
+            access,
         }],
         holds: Vec::new(),
         fill: 0,
@@ -1857,6 +1949,7 @@ device:
                 memories: sim.memories(),
                 topology: sim.topology(),
                 acc: AccFlags::default(),
+                macros: false,
             };
             let p = dma_profile(&desc, &node);
             let want = by_lookup(

@@ -16,11 +16,16 @@
 # - `latency`: the task's fixed latency in cycles, the sum of the terms (as
 #   `ops`). It uses no resource: the task starts its work after it, as
 #   after the Muon's `overhead`.
-# - `reads`, `writes`: per entry {field, bytes, if?, unless?}: `bytes`
-#   bytes read from (written to) the memory block that holds the address
-#   in the u64 field `field`; `dst` (or an address of 0) is the base of the
-#   task's destination range.
-# - `if` and `unless` each give one NAME or a list of names: a term or an
+# - `reads`, `writes`: per entry {field, bytes, pitch?, word?, span?, if?, unless?}:
+#   `bytes` bytes read from (written to) the memory block that holds the
+#   address in the u64 field `field`; `dst` (or an address of 0) is the
+#   base of the task's destination range. `pitch`: the bytes between the
+#   lanes of one access (SRAM macro arrays only; absent or 0: contiguous).
+#   `word`: the bytes one lane accesses (SRAM macro arrays only; absent or
+#   0: the PE's beat), e.g. a lane storing a transposed block's whole row.
+#   `span`: the lanes gather (scatter) at random words of `span` bytes from
+#   the address instead (SRAM macro arrays only; absent or 0: the pitch).
+#   `if` and `unless` each give one NAME or a list of names: a term or an
 #   entry counts when every NAME of `if` is true and every NAME of
 #   `unless` is false.
 # - An expression is a sum (+) of products (*) of integer literals and the
@@ -338,3 +343,33 @@
     writes:
       - {field: out, bytes: rows * cols * 2, unless: OUT_F32}
       - {field: out, bytes: rows * cols * 4, if: OUT_F32}
+
+- id: 10
+  name: opaque_lanes
+  summary: an opaque task whose lanes access memory at a pitch
+  semantics: |
+    Writes nothing. As opaque, and the lanes of one access of the read
+    (write) are rd_pitch (wr_pitch) bytes apart: lane i of warp j is at
+    ((j / c) * lanes + i) * pitch + (j % c) * word from the start, c =
+    pitch / word (pitch = word or 0: contiguous; pitch = n * word: down
+    the columns of a matrix with rows of n words). Only SRAM macro arrays
+    see the pitch.
+  fields:
+    - [src, u64, "read: the address that the task reads; 0: the destination"]
+    - [ops, u32, "the lane operations"]
+    - [bytes_in, u32, "the bytes read from src"]
+    - [bytes_out, u32, "the bytes written to the destination"]
+    - [latency, u32, "the fixed latency in cycles (no resource); 0: none"]
+    - [rd_pitch, u32, "the bytes between the lanes of a read access; 0: contiguous"]
+    - [wr_pitch, u32, "the bytes between the lanes of a write access; 0: contiguous"]
+    - [wr_word, u32, "the bytes one lane writes per access; 0: the beat"]
+    - [rd_word, u32, "the bytes one lane reads per access; 0: the beat"]
+    - [wr_span, u32, "bytes the lanes scatter their writes over at random words; 0: the pitch"]
+    - [rd_span, u32, "bytes the lanes gather their reads from at random words; 0: the pitch"]
+  time:
+    ops: [ops]
+    latency: [latency]
+    reads:
+      - {field: src, bytes: bytes_in, pitch: rd_pitch, word: rd_word, span: rd_span}
+    writes:
+      - {field: dst, bytes: bytes_out, pitch: wr_pitch, word: wr_word, span: wr_span}

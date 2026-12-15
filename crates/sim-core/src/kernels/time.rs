@@ -94,6 +94,14 @@ struct CondTerm {
 struct AccessEntry {
     field: String,
     bytes: Text,
+    /// Bytes between the lanes of one access (`sim::macros`); absent:
+    /// contiguous.
+    pitch: Option<Text>,
+    /// Bytes one lane accesses (`sim::macros`); absent or 0: the beat.
+    word: Option<Text>,
+    /// Bytes the lanes scatter over at random words (`sim::macros`);
+    /// absent or 0: the pitch pattern.
+    span: Option<Text>,
     #[serde(rename = "if")]
     if_: Option<Names>,
     unless: Option<Names>,
@@ -121,6 +129,12 @@ pub struct Term {
 pub struct Access {
     pub address: Address,
     pub bytes: Expr,
+    /// Bytes between the lanes of one access; `None`: contiguous.
+    pub pitch: Option<Expr>,
+    /// Bytes one lane accesses; `None`: the beat.
+    pub word: Option<Expr>,
+    /// Bytes the lanes scatter over at random words; `None`: the pitch pattern.
+    pub span: Option<Expr>,
     /// Every condition must hold (none: always).
     pub cond: Vec<Cond>,
 }
@@ -222,6 +236,17 @@ pub struct Traffic {
     pub latency: u64,
     pub reads: Vec<(u64, u64)>,
     pub writes: Vec<(u64, u64)>,
+    /// Per read (write): the bytes between the lanes of one access (0:
+    /// contiguous), for SRAM macro arrays (`sim::macros`).
+    pub read_pitch: Vec<u64>,
+    pub write_pitch: Vec<u64>,
+    /// Per read (write): the bytes one lane accesses (0: the beat).
+    pub read_word: Vec<u64>,
+    pub write_word: Vec<u64>,
+    /// Per read (write): the bytes its lanes scatter over at random words
+    /// (0: the pitch pattern).
+    pub read_span: Vec<u64>,
+    pub write_span: Vec<u64>,
 }
 
 /// The integer field `name` of `fields`, or the reason it is not one.
@@ -319,6 +344,21 @@ fn access(e: &AccessEntry, kernel: &Kernel) -> Result<Access, String> {
     Ok(Access {
         address,
         bytes: expr(&e.bytes, &kernel.fields)?,
+        pitch: e
+            .pitch
+            .as_ref()
+            .map(|p| expr(p, &kernel.fields))
+            .transpose()?,
+        word: e
+            .word
+            .as_ref()
+            .map(|w| expr(w, &kernel.fields))
+            .transpose()?,
+        span: e
+            .span
+            .as_ref()
+            .map(|w| expr(w, &kernel.fields))
+            .transpose()?,
         cond: conds(&e.if_, &e.unless, kernel)?,
     })
 }
@@ -393,8 +433,13 @@ impl Kernel {
         };
         let ops = sum(&self.time.ops, "ops")?;
         let latency = sum(&self.time.latency, "latency")?;
-        let entries = |list: &[Access]| -> Result<Vec<(u64, u64)>, String> {
+        // (address, bytes) per entry, its pitch, its lane word and its span.
+        type Entries = (Vec<(u64, u64)>, Vec<u64>, Vec<u64>, Vec<u64>);
+        let entries = |list: &[Access]| -> Result<Entries, String> {
             let mut out = Vec::new();
+            let mut pitch = Vec::new();
+            let mut word = Vec::new();
+            let mut span = Vec::new();
             for a in list.iter().filter(|a| on(&a.cond)) {
                 let bytes = eval(&a.bytes)?;
                 if bytes == 0 {
@@ -410,14 +455,25 @@ impl Kernel {
                     }
                 };
                 out.push((addr, bytes));
+                pitch.push(a.pitch.as_ref().map(eval).transpose()?.unwrap_or(0));
+                word.push(a.word.as_ref().map(eval).transpose()?.unwrap_or(0));
+                span.push(a.span.as_ref().map(eval).transpose()?.unwrap_or(0));
             }
-            Ok(out)
+            Ok((out, pitch, word, span))
         };
+        let (reads, read_pitch, read_word, read_span) = entries(&self.time.reads)?;
+        let (writes, write_pitch, write_word, write_span) = entries(&self.time.writes)?;
         Ok(Traffic {
             ops,
             latency,
-            reads: entries(&self.time.reads)?,
-            writes: entries(&self.time.writes)?,
+            reads,
+            writes,
+            read_pitch,
+            write_pitch,
+            read_word,
+            write_word,
+            read_span,
+            write_span,
         })
     }
 }

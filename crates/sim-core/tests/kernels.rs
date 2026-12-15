@@ -5,7 +5,7 @@
 use sim_core::kernels::{self, FieldType, Traffic};
 
 #[test]
-fn the_registry_holds_kernel_0_and_the_kernels_of_the_encoder_and_pi05() {
+fn the_registry_holds_kernel_0_the_kernels_of_the_encoder_and_pi05_and_opaque_lanes() {
     let k = kernels::registry();
     let names: Vec<(u32, &str, u64)> = k.iter().map(|k| (k.id, k.name.as_str(), k.bytes)).collect();
     assert_eq!(
@@ -21,13 +21,15 @@ fn the_registry_holds_kernel_0_and_the_kernels_of_the_encoder_and_pi05() {
             (7, "softmax_merge", 40),
             (8, "softmax_probs", 48),
             (9, "epilogue_x", 80),
+            (10, "opaque_lanes", 48),
         ]
     );
     assert_eq!(kernels::by_id(3).unwrap().name, "softmax_stats");
-    assert!(kernels::by_id(10).is_none());
+    assert!(kernels::by_id(11).is_none());
     assert_eq!(kernels::name(0), Some("opaque"));
     assert_eq!(kernels::name(9), Some("epilogue_x"));
-    assert_eq!(kernels::name(10), None);
+    assert_eq!(kernels::name(10), Some("opaque_lanes"));
+    assert_eq!(kernels::name(11), None);
 }
 
 #[test]
@@ -263,6 +265,12 @@ fn t(ops: u64, reads: &[(u64, u64)], writes: &[(u64, u64)]) -> Traffic {
         latency: 0,
         reads: reads.to_vec(),
         writes: writes.to_vec(),
+        read_pitch: vec![0; reads.len()],
+        write_pitch: vec![0; writes.len()],
+        read_word: vec![0; reads.len()],
+        write_word: vec![0; writes.len()],
+        read_span: vec![0; reads.len()],
+        write_span: vec![0; writes.len()],
     }
 }
 
@@ -605,4 +613,29 @@ fn the_traffic_of_epilogue_x_by_its_flags() {
             &[(out, x * 4)]
         )
     );
+}
+
+#[test]
+fn opaque_lanes_gives_the_pitch_of_its_read_and_write() {
+    let got = traffic(
+        10,
+        &[
+            ("src", 0x100),
+            ("ops", 7),
+            ("bytes_in", 64),
+            ("bytes_out", 32),
+            ("rd_pitch", 0),
+            ("wr_pitch", 128),
+            ("wr_word", 32),
+            ("rd_span", 4096),
+        ],
+        DST,
+    );
+    assert_eq!(
+        (got.reads, got.writes),
+        (vec![(0x100, 64)], vec![(DST, 32)])
+    );
+    assert_eq!((got.read_pitch, got.write_pitch), (vec![0], vec![128]));
+    assert_eq!((got.read_word, got.write_word), (vec![0], vec![32]));
+    assert_eq!((got.read_span, got.write_span), (vec![4096], vec![0]));
 }

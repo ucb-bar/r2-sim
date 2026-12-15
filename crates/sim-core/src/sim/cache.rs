@@ -595,6 +595,7 @@ impl super::Sim {
             }),
             rate,
             latency: 0,
+            access: Vec::new(),
         })
     }
 }

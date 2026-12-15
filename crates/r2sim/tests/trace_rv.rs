@@ -258,7 +258,7 @@ fn a_muon_task_of_an_rv_run_is_labelled_with_its_kernel_and_flags() {
         f("kind"),
         serde_json::json!({"name": "kind", "shift": 0, "bits": 16, "enum":
             ["opaque", "row_stats", "epilogue", "softmax_stats", "softmax_apply", "rms_norm",
-             "rope", "softmax_merge", "softmax_probs", "epilogue_x"]})
+             "rope", "softmax_merge", "softmax_probs", "epilogue_x", "opaque_lanes"]})
     );
     assert_eq!(
         f("bias"),

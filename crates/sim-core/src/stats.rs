@@ -462,6 +462,10 @@ pub struct Stats {
     /// (left out of the JSON when there is none).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub caches: Vec<crate::sim::cache::CacheStats>,
+    /// Per SRAM macro array (the `macros` experiment): its counters (left
+    /// out of the JSON when there is none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub macros: Vec<crate::sim::macros::MacroStats>,
 }
 
 /// Resource totals at a program mark: per resource (by id), busy, culprit

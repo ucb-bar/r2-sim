@@ -688,9 +688,28 @@ struct MemSec {
     bank: HashMap<String, BankSec>,
     /// This scratch memory caches a DRAM (an experiment; `sim::cache`).
     cache: Option<CacheKeySec>,
+    /// A scratch or tmem memory built of SRAM macros (an experiment;
+    /// `sim::macros`).
+    macros: Option<MacrosSec>,
     /// A tmem: `free` lifts the access rules of the tmem model (default
     /// `strict`).
     rules: Option<String>,
+}
+
+/// `macros: {banks, subbanks, width_bytes, bank_bytes, swizzle}` on a
+/// scratch or tmem memory (`sim::macros`): `banks` (default 1) vertical
+/// banks of `bank_bytes` (default: the range / banks), each of `subbanks`
+/// macros with ports of `width_bytes`, and the offset ranges whose subbank
+/// is swizzled.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MacrosSec {
+    banks: Option<u64>,
+    subbanks: u64,
+    width_bytes: u64,
+    bank_bytes: Option<Num>,
+    #[serde(default)]
+    swizzle: Vec<[Num; 2]>,
 }
 
 /// `cache: {of: <dram>, line_bytes: L}` on a scratch memory.
@@ -833,6 +852,9 @@ struct CompSec {
     /// Clock ratio to the core clock (default 1).
     clock: Option<Num>,
     overhead: Option<u64>,
+    /// A vector unit's lanes: the words of one access (the access pattern
+    /// of SRAM macro arrays, `sim::macros`; default 16).
+    lanes: Option<u64>,
     utilization: Option<Num>,
     latency: Option<u64>,
     inflight: Option<u32>,
@@ -1916,6 +1938,9 @@ impl Builder {
                         return err(format!("{name}: needs exactly one addr range"));
                     };
                     let range = Range::new(base + a.bytes()?, base + b.bytes()?);
+                    if let Some(mc) = &m.macros {
+                        self.macros(mc, &name, &m.kind, range)?;
+                    }
                     if m.kind == "scratch" {
                         for sl in &slaves {
                             self.scratch_ports.push((name.clone(), sl.clone(), port));
@@ -1959,6 +1984,44 @@ impl Builder {
                 k => return err(format!("{name}: unknown memory type {k:?}")),
             }
         }
+        Ok(())
+    }
+
+    /// Makes memory `name` (of `kind`, at `range`) an array of SRAM macros.
+    fn macros(
+        &mut self,
+        mc: &MacrosSec,
+        name: &str,
+        kind: &str,
+        range: Range,
+    ) -> Result<(), ConfigError> {
+        if kind == "dram" {
+            return err(format!("{name}: macros on a dram memory"));
+        }
+        let banks = mc.banks.unwrap_or(1);
+        let bank_bytes = match &mc.bank_bytes {
+            Some(b) => b.bytes()?,
+            None => range.len() / banks.max(1),
+        };
+        if banks == 0 || mc.subbanks == 0 || mc.width_bytes == 0 || bank_bytes == 0 {
+            return err(format!("{name}: macros with a 0"));
+        }
+        let mut swizzle = Vec::new();
+        for [a, b] in &mc.swizzle {
+            swizzle.push((a.bytes()?, b.bytes()?));
+        }
+        if !swizzle.is_empty() && !mc.subbanks.is_power_of_two() {
+            return err(format!("{name}: a swizzle needs a power-of-two subbanks"));
+        }
+        self.built.sim.add_macros(crate::sim::macros::MacroConfig {
+            name: name.to_string(),
+            range: (range.base, range.bound),
+            banks,
+            subbanks: mc.subbanks,
+            width: mc.width_bytes,
+            bank_bytes,
+            swizzle,
+        });
         Ok(())
     }
 
@@ -2290,6 +2353,7 @@ impl Builder {
                         masters: atts,
                         utilization: utilization()?,
                         overhead: c.overhead.unwrap_or(0),
+                        lanes: c.lanes.unwrap_or(16).max(1),
                     }
                 }
                 "dma" => PeParams::Dma {

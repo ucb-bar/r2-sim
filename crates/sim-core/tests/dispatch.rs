@@ -200,6 +200,7 @@ fn a_muon_task_that_reads_null_output_warns() {
                 masters: Vec::new(),
                 utilization: sim_core::Ratio::ONE,
                 overhead: 0,
+                lanes: 16,
             },
         },
     );
